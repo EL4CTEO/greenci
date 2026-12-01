@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   build:
@@ -30,13 +31,18 @@ jobs:
       - name: package
         run: |
           name=greenci-${{ matrix.target }}
-          mkdir "$name"
+          mkdir "$name" bin
           cp target/${{ matrix.target }}/release/greenci${{ matrix.ext }} README.md LICENSE "$name/"
+          cp target/${{ matrix.target }}/release/greenci${{ matrix.ext }} bin/
           if [ "${{ matrix.ext }}" = ".exe" ]; then 7z a "$name.zip" "$name" >/dev/null; else tar czf "$name.tar.gz" "$name"; fi
       - uses: actions/upload-artifact@v7
         with:
           name: archive-${{ matrix.target }}
           path: greenci-*.*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.target }}
+          path: bin/
 
   github:
     needs: build
@@ -55,6 +61,25 @@ jobs:
         with:
           body_path: notes.md
           files: greenci-*
+
+  npm:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bin-*
+          path: dist
+      - if: env.NODE_AUTH_TOKEN != ''
+        # the token may only stage: approve each version with 2FA on npmjs.com
+        run: node npm/publish.mjs "${GITHUB_REF_NAME#v}" dist --stage
 
   crates:
     needs: build
