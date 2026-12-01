@@ -95,6 +95,7 @@ impl Repo {
             .args(args)
             .env("GREENCI_HOME", self.home.path())
             .env("GREENCI_DOCKER", "off")
+            .env("GREENCI_WSL", "off")
             .env("NO_COLOR", "1")
             .env_remove("GITHUB_TOKEN");
         if let Some(actions) = &self.actions {
@@ -542,6 +543,11 @@ jobs:
     assert_eq!(jobs, [("call / compile", "success"), ("call / verify", "failure"), ("after", "skipped")]);
     assert_eq!(summary["failures"][0]["job"], "call/verify");
 
+    // exec reaches a job inside the called workflow, with its inputs.
+    let inside =
+        repo.greenci(&["exec", "--secret", "TOKEN=inherited", "--", "bash", "-c", "echo job=$GITHUB_JOB"]);
+    assert!(inside.stdout.contains("job=verify"), "{}\n{}", inside.stdout, inside.stderr);
+
     write(repo.path(), "check.sh", "exit 0\n");
     let second = repo.greenci(&["rerun", "--json", "--secret", "TOKEN=inherited"]);
     assert_eq!(second.code, 0, "{}\n{}", second.stdout, second.stderr);
@@ -581,6 +587,39 @@ fn a_release_workflow_does_not_start_on_a_branch_push() {
     // Asking for it by name always works.
     assert_eq!(started(&repo.run(&["release.yml"])), ["Release"]);
     assert_eq!(started(&repo.run(&["Nightly"])), ["Nightly"]);
+}
+
+#[test]
+fn pre_push_hook_and_committed_only() {
+    let repo = Repo::new(&[
+        (
+            ".github/workflows/ci.yml",
+            &format!(
+                "{HEADER}jobs:\n  job:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v6\n      - run: test \"$(cat state.txt)\" = good\n      - run: test -z \"$ACTIONS_CACHE_URL\"\n"
+            ),
+        ),
+        ("state.txt", "good\n"),
+    ]);
+    // An uncommitted change breaks the working tree, not the commit.
+    write(repo.path(), "state.txt", "bad\n");
+    assert_eq!(repo.run(&[]).code, 1);
+    assert_eq!(repo.run(&["--committed"]).code, 0, "--committed must test HEAD, not the working tree");
+
+    let installed = repo.greenci(&["hook", "install"]);
+    assert_eq!(installed.code, 0, "{}", installed.stderr);
+    let hook = repo.path().join(".git").join("hooks").join("pre-push");
+    let script = fs::read_to_string(&hook).unwrap();
+    assert!(script.starts_with("#!/bin/sh\n") && script.contains("greenci run --committed --quiet"));
+    assert_eq!(repo.greenci(&["hook", "install"]).code, 0, "installing twice is fine");
+    assert!(repo.greenci(&["hook", "uninstall"]).stdout.contains("removed"));
+    assert!(!hook.exists());
+
+    // A hook someone else wrote is not touched.
+    fs::write(&hook, "#!/bin/sh\necho mine\n").unwrap();
+    assert_eq!(repo.greenci(&["hook", "install"]).code, 2);
+    assert_eq!(repo.greenci(&["hook", "uninstall"]).code, 2);
+    assert_eq!(fs::read_to_string(&hook).unwrap(), "#!/bin/sh\necho mine\n");
+    assert_eq!(repo.greenci(&["hook", "install", "--force"]).code, 0);
 }
 
 fn have(program: &str) -> bool {
@@ -741,6 +780,7 @@ fn linux_jobs_run_in_containers() {
         run: |
           grep -q Alpine /etc/os-release
           ping -c 1 -W 5 cache
+          wget -q -O - --header "Authorization: Bearer $ACTIONS_RUNTIME_TOKEN" "${{ACTIONS_CACHE_URL}}_apis/artifactcache/caches?key=x" | grep -q totalCount
 "#
             ),
         ),
@@ -760,4 +800,67 @@ fn linux_jobs_run_in_containers() {
         .unwrap();
     assert_eq!(summary["passed"], 2, "{summary:#}");
     assert!(summary["jobs"][0]["backend"].as_str().unwrap().starts_with("docker "));
+    eprintln!("docker backend ran: {}", summary["jobs"]);
+}
+
+/// Runs only where `GREENCI_TEST_WSL` names a WSL distribution that has
+/// `bash` and `git`.
+#[test]
+fn linux_jobs_run_in_wsl() {
+    let Ok(distro) = std::env::var("GREENCI_TEST_WSL") else { return };
+    let repo = Repo::new(&[
+        (
+            ".github/workflows/ci.yml",
+            &format!(
+                r#"{HEADER}jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - id: os
+        run: |
+          test "$RUNNER_OS" = Linux
+          test "$(uname -s)" = Linux
+          test "$(cat hello.txt)" = "from windows"
+          test "$GITHUB_WORKSPACE" = "$PWD"
+          echo "kernel=$(uname -s)" >> "$GITHUB_OUTPUT"
+          echo "CARRIED=yes" >> "$GITHUB_ENV"
+          echo made-in-wsl > out.txt
+      - env:
+          TRICKY: "a'b c"
+        run: |
+          test "${{{{ steps.os.outputs.kernel }}}}" = Linux
+          test "$CARRIED" = yes
+          test "$TRICKY" = "a'b c"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: out
+          path: out.txt
+      - name: Too slow
+        timeout-minutes: 0.03
+        run: sleep 60
+"#
+            ),
+        ),
+        ("hello.txt", "from windows\n"),
+    ]);
+    let run = |args: &[&str]| {
+        let output = repo.command(args).env("GREENCI_WSL", &distro).stdin(Stdio::null()).output().unwrap();
+        Output {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    };
+    let started = std::time::Instant::now();
+    let output = run(&["run", "--json"]);
+    let summary = output.summary();
+    assert_eq!(output.code, 1, "{}\n{}", output.stdout, output.stderr);
+    assert!(started.elapsed().as_secs() < 50, "the timeout must stop the step inside WSL");
+    assert!(summary["jobs"][0]["backend"].as_str().unwrap().starts_with("wsl "), "{summary:#}");
+    assert_eq!(summary["failures"][0]["step"], "Too slow", "{summary:#}");
+    assert_eq!(output.step("Run actions/upload-artifact@v4")["conclusion"], "success");
+
+    let exec = run(&["exec", "--", "uname", "-s"]);
+    assert!(exec.stdout.contains("Linux"), "{}\n{}", exec.stdout, exec.stderr);
 }

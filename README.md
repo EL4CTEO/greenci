@@ -38,7 +38,7 @@ That is greenci running its own CI. `rerun` did not check out, install or rebuil
 cargo install greenci
 ```
 
-You need `git`. JavaScript actions need `node`. Linux jobs on Windows or macOS need Docker.
+You need `git`. JavaScript actions need `node`. Linux jobs need Docker on macOS, and Docker or a WSL distribution on Windows.
 
 ## Use
 
@@ -51,6 +51,7 @@ greenci shell               # or open a shell there
 greenci logs                # the log of the steps that failed
 greenci list                # workflows, jobs, and which can run here
 greenci check               # find workflow errors without running anything
+greenci hook install        # stop a `git push` when CI fails locally
 ```
 
 It reads the workflows you already have. There is no config file, and nothing is written inside your repository.
@@ -81,11 +82,11 @@ Exit codes: `0` passed, `1` failed, `2` bad usage or a broken workflow, `3` no j
 
 | `runs-on` | On Linux | On macOS | On Windows |
 | --- | --- | --- | --- |
-| `ubuntu-*` | host | Docker | Docker |
+| `ubuntu-*` | host | Docker | Docker, or WSL |
 | `macos-*` | N/A | host | N/A |
 | `windows-*` | N/A | N/A | host |
 
-"Host" means the steps run directly on your machine, like a self-hosted runner: a step that installs something installs it for real. Use `--docker` to put Linux jobs in containers on Linux too. Images come from `-P ubuntu-latest=image`; the default is `ghcr.io/catthehacker/ubuntu:act-latest`.
+**"Host" means the steps run directly on your machine, like a self-hosted runner.** A step that installs or deletes something does it for real, and actions written for throwaway runners behave as if yours were one. Use `--docker` to put Linux jobs in containers on Linux too, and `--wsl` to prefer WSL over Docker on Windows. Images come from `-P ubuntu-latest=image`; the default is `ghcr.io/catthehacker/ubuntu:act-latest`.
 
 ## How faithful it is
 
@@ -95,13 +96,13 @@ Replaced with local versions, because the real ones talk to GitHub's servers: `a
 
 Not yet:
 
-- `paths` filters are not applied. (`branches` and `tags` filters are, so a release workflow never starts by accident; naming a workflow always runs it.)
-- Actions that cache through GitHub's cache service (`Swatinem/rust-cache`, `setup-node` with `cache:`) run, but skip the caching.
+- Actions that cache through GitHub's cache service (`Swatinem/rust-cache`, `setup-node` with `cache:`) get a local cache service in Docker jobs only. On the host and in WSL they run but skip the caching, on purpose: such actions also clean up what they cache (`rust-cache` empties `~/.cargo/bin` and deletes your crates.io token), which is fine on a runner and not on your machine.
 - `permissions`, `concurrency`, environments and OIDC tokens are ignored.
-- `exec` and `shell` do not reach jobs inside a reusable workflow.
-- The Docker backend is new and has had much less use than host mode.
+- The Docker and WSL backends are new and have had much less use than host mode. In WSL the workspace is on the Windows disk (`/mnt/c`), so builds are slower than on Linux.
 
-`greenci rerun` skips the steps that already passed. Before you push, finish with a full `greenci run`.
+`greenci run` with no workflow starts what a push (or a pull request) of the current branch would start on GitHub: `branches`, `tags` and `paths` filters are applied, so a release workflow never starts by accident. Naming a workflow always runs it.
+
+`greenci rerun` skips the steps that already passed. Before you push, finish with a full `greenci run`, or let the hook do it: `greenci hook install` adds a pre-push hook that runs `greenci run --committed` (the commit, without uncommitted changes) and stops the push if it fails.
 
 ## Secrets and variables
 

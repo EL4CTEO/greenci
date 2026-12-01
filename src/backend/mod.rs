@@ -2,15 +2,17 @@
 
 mod docker;
 mod host;
+pub mod wsl;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub use docker::{
-    Docker, DockerSpec, Service, ServiceSpec, docker_available, docker_program, remove_run, split_options,
-    start_services, stop_services,
+    Docker, DockerSpec, Service, ServiceSpec, bridge_gateway, docker_available, docker_program, remove_run,
+    split_options, start_services, stop_services,
 };
 pub use host::Host;
+pub use wsl::Wsl;
 
 use crate::env::EnvMap;
 use crate::util::Os;
@@ -51,6 +53,10 @@ pub trait Backend: Send + Sync {
     fn find_program(&self, name: &str, env: &EnvMap) -> Option<String>;
 
     fn command(&self, exec: &Exec) -> Command;
+
+    /// Stops processes of a job that outlived their step. Backends whose
+    /// processes die with them need not do anything.
+    fn kill_stragglers(&self, _tracking_id: &str) {}
 
     /// Releases what the backend holds. `keep` asks to leave it resumable
     /// (a failed job can be re-run from a step).

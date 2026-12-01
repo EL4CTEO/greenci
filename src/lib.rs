@@ -2,8 +2,10 @@
 
 pub mod action;
 pub mod backend;
+pub mod cachesvc;
 pub mod env;
 pub mod expr;
+pub mod filter;
 pub mod glob;
 pub mod mcp;
 pub mod ops;

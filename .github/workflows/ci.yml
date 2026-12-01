@@ -31,7 +31,7 @@ jobs:
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
-        run: cargo test
+        run: cargo test -- --nocapture --test-threads 4
         env:
           # GitHub's Linux runners have a Docker daemon; the container
           # backend is only tested there.

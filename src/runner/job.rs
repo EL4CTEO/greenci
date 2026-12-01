@@ -19,6 +19,7 @@ use super::mask::Masker;
 use super::shell;
 use crate::action::{self, ActionRef, Metadata, Runs};
 use crate::backend::{self, Backend, Docker, DockerSpec, Exec, Host, ServiceSpec};
+use crate::cachesvc::CacheService;
 use crate::env::EnvMap;
 use crate::expr::{self, Contexts, Status};
 use crate::proc::{self, Cancel, Exit};
@@ -42,6 +43,8 @@ pub(crate) struct Shared {
     pub cancel: Cancel,
     pub github: Map<String, Value>,
     pub event_payload: Value,
+    /// The local cache service, for actions that cache through GitHub's.
+    pub cache: Option<Arc<CacheService>>,
 }
 
 impl Shared {
@@ -58,7 +61,13 @@ impl Shared {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Placement {
     Host,
-    Docker { image: String },
+    Docker {
+        image: String,
+    },
+    /// A WSL distribution, for Linux jobs on Windows without Docker.
+    Wsl {
+        distro: String,
+    },
     Unsupported(String),
 }
 
@@ -67,6 +76,7 @@ impl Placement {
         match self {
             Placement::Host => "host".to_string(),
             Placement::Docker { image } => format!("docker {image}"),
+            Placement::Wsl { distro } => format!("wsl {distro}"),
             Placement::Unsupported(reason) => reason.clone(),
         }
     }
@@ -253,7 +263,7 @@ impl JobRunner {
             util::remove_tree(&work).ok();
         }
         let os = match spec.placement {
-            Placement::Docker { .. } => Os::Linux,
+            Placement::Docker { .. } | Placement::Wsl { .. } => Os::Linux,
             _ => Os::host(),
         };
         let dirs = Dirs {
@@ -308,6 +318,12 @@ impl JobRunner {
                     network = Some(net.clone());
                 }
                 Box::new(docker)
+            }
+            Placement::Wsl { distro } => {
+                if !services.is_empty() {
+                    bail!("service containers need Docker");
+                }
+                Box::new(backend::Wsl::start(distro, &dirs.temp.join("_wsl"))?)
             }
             Placement::Unsupported(reason) => bail!("{reason}"),
         };
@@ -378,6 +394,25 @@ impl JobRunner {
             fixed_env.push(("RUNNER_DEBUG".to_string(), "1".to_string()));
         }
         fixed_env.push((proc::TRACKING_VARIABLE.to_string(), prefix.clone()));
+        if let Some(cache) = &shared.cache {
+            let url = match &spec.placement {
+                // Never on the host. Actions that cache also "clean up"
+                // what they cached, as if the machine were thrown away
+                // afterwards: Swatinem/rust-cache empties ~/.cargo/bin and
+                // deletes ~/.cargo/credentials.toml. In a container that
+                // is harmless; on someone's machine it is not.
+                Placement::Host => None,
+                Placement::Docker { .. } => cache.container_url(),
+                // A WSL guest does not reach this machine's loopback.
+                Placement::Wsl { .. } => None,
+                Placement::Unsupported(_) => None,
+            };
+            if let Some(url) = url {
+                fixed_env.push(("ACTIONS_CACHE_URL".to_string(), url));
+                fixed_env.push(("ACTIONS_RUNTIME_TOKEN".to_string(), cache.token.clone()));
+                masker.add(&cache.token);
+            }
+        }
 
         let mut secrets = shared.options.secrets.clone();
         secrets.entry("GITHUB_TOKEN".to_string()).or_insert_with(|| g("token"));
@@ -601,6 +636,7 @@ impl JobRunner {
         if self.spec.placement == Placement::Host {
             proc::kill_tracked(&self.tracking_id);
         }
+        self.backend.kill_stragglers(&self.tracking_id);
         let keep = result != JobResult::Success;
         self.backend.finish(keep);
         if !self.host_services.is_empty() {
@@ -1485,7 +1521,7 @@ pub(crate) fn run_job(shared: Arc<Shared>, spec: JobSpec) -> JobOutcome {
         backend: spec.placement.describe(),
     });
     let os = match spec.placement {
-        Placement::Docker { .. } => Os::Linux,
+        Placement::Docker { .. } | Placement::Wsl { .. } => Os::Linux,
         _ => Os::host(),
     };
     shared.update_job(&key, |job| {

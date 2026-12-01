@@ -37,6 +37,8 @@ pub enum BackendMode {
     Host,
     /// Linux jobs always run in containers, even on a Linux host.
     Docker,
+    /// On Windows, Linux jobs run in WSL even when Docker is there.
+    Wsl,
 }
 
 /// The choices that shape a run. They are stored with the run (secrets
@@ -77,6 +79,9 @@ pub struct RunOptions {
     /// Finished runs to keep for this repository.
     #[serde(default)]
     pub keep: usize,
+    /// Check out `HEAD` only, without the uncommitted changes.
+    #[serde(default)]
+    pub committed: bool,
 }
 
 /// How to continue an earlier run instead of starting a new one.

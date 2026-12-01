@@ -10,3 +10,7 @@ First release.
 - Reusable workflows, job containers and services.
 - Composite, JavaScript and Docker actions; local versions of `checkout`, `cache` and the artifact actions.
 - `--json` output and an MCP server for coding agents.
+- Linux jobs on Windows through WSL when Docker is not there.
+- `hook install`: a pre-push hook that stops a push when CI fails locally.
+- A local cache service for actions built on `@actions/cache`, in container jobs.
+- `branches`, `tags` and `paths` filters decide what `greenci run` starts.

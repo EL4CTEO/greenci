@@ -13,6 +13,7 @@ use super::context::{RunMeta, event_payload, github_context};
 use super::job::{self, JobOutcome, JobSpec, Placement, Shared, StepEnvironment};
 use super::{BackendMode, Plan, RepoInfo, Resume, RunOptions};
 use crate::backend::docker_available;
+use crate::cachesvc;
 use crate::expr::{self, Contexts, Status};
 use crate::proc::Cancel;
 use crate::report::{Event, Reporter, SilentReporter, summarize};
@@ -100,12 +101,20 @@ pub fn place(runs_on: &Value, container: &Value, has_services: bool, options: &R
             Placement::Host
         };
     }
+    let needs_docker = container_image.is_some() || has_services;
+    let wsl = if host == Os::Windows { crate::backend::wsl::default_distro() } else { None };
+    if let Some(distro) = wsl
+        && !needs_docker
+        && (options.backend == BackendMode::Wsl || !docker_available())
+    {
+        return Placement::Wsl { distro };
+    }
     if !docker_available() {
         return Placement::Unsupported(if host == Os::Linux {
             "needs Docker, which is not running".to_string()
         } else {
             format!(
-                "needs Linux ({}): start Docker to run it in a container, or pass --host to try it on this machine",
+                "needs Linux ({}): start Docker or install a WSL distribution, or pass --host to try it on this machine",
                 labels.join(", ")
             )
         });
@@ -130,7 +139,7 @@ fn build_shared(
     record: RunRecord,
     reporter: Arc<dyn Reporter>,
     cancel: Cancel,
-) -> Arc<Shared> {
+) -> Shared {
     let meta = RunMeta {
         run_id: u64::from_str_radix(&record.id, 36).unwrap_or(1),
         attempt: record.attempt,
@@ -146,7 +155,7 @@ fn build_shared(
         stored => stored.clone(),
     };
     let github = github_context(&repo, &meta, &payload);
-    Arc::new(Shared {
+    Shared {
         run_id: record.id.clone(),
         store,
         repo,
@@ -157,7 +166,8 @@ fn build_shared(
         cancel,
         github,
         event_payload: payload,
-    })
+        cache: None,
+    }
 }
 
 enum State {
@@ -364,24 +374,7 @@ impl Scheduler {
             bail!("'{uses}' is nested more than {MAX_CALL_DEPTH} workflows deep");
         }
         let with = expr::eval_value(&job.with, ctx).map_err(|e| anyhow!("in 'with': {e}"))?;
-        let own = &self.shared.options.secrets;
-        let secrets = match &job.secrets {
-            Value::String(word) if word == "inherit" => own.clone(),
-            Value::Object(map) => {
-                let mut passed = IndexMap::new();
-                for (name, template) in map {
-                    let value = match template {
-                        Value::String(text) => {
-                            expr::eval_string(text, ctx).map_err(|e| anyhow!("in 'secrets.{name}': {e}"))?
-                        }
-                        other => expr::to_display(other),
-                    };
-                    passed.insert(name.clone(), value);
-                }
-                passed
-            }
-            _ => IndexMap::new(),
-        };
+        let secrets = passed_secrets(job, &self.shared.options.secrets, ctx)?;
         Ok((with, secrets))
     }
 
@@ -804,6 +797,75 @@ fn called_workflow(shared: &Shared, uses: &str) -> Result<std::path::PathBuf> {
     Ok(root.join(path))
 }
 
+/// The secrets a calling job hands to the workflow it calls: all of its
+/// own with `secrets: inherit`, or the ones it maps by name.
+fn passed_secrets(
+    job: &Job,
+    own: &IndexMap<String, String>,
+    ctx: &Contexts,
+) -> Result<IndexMap<String, String>> {
+    Ok(match &job.secrets {
+        Value::String(word) if word == "inherit" => own.clone(),
+        Value::Object(map) => {
+            let mut passed = IndexMap::new();
+            for (name, template) in map {
+                let value = match template {
+                    Value::String(text) => {
+                        expr::eval_string(text, ctx).map_err(|e| anyhow!("in 'secrets.{name}': {e}"))?
+                    }
+                    other => expr::to_display(other),
+                };
+                passed.insert(name.clone(), value);
+            }
+            passed
+        }
+        _ => IndexMap::new(),
+    })
+}
+
+/// Loads the workflow a job calls and builds the state its jobs share:
+/// the caller's run, with the called workflow's inputs and secrets.
+/// Also returns the `on.workflow_call` definition.
+fn enter_call(
+    parent: &Arc<Shared>,
+    uses: &str,
+    with: &Value,
+    secrets: IndexMap<String, String>,
+    cancel: Cancel,
+) -> Result<(Arc<Shared>, Value)> {
+    let path = called_workflow(parent, uses)?;
+    let workflow = workflow::load(&path)?;
+    let problems = workflow::check(&workflow);
+    if !problems.is_empty() {
+        bail!("{}", problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "));
+    }
+    let Some(definition) = workflow.events.get("workflow_call").cloned() else {
+        bail!("'{uses}' is not a reusable workflow: it has no 'on: workflow_call'");
+    };
+    let given: IndexMap<String, String> = with
+        .as_object()
+        .map(|map| map.iter().map(|(k, v)| (k.clone(), expr::to_display(v))).collect())
+        .unwrap_or_default();
+    let mut options = parent.options.clone();
+    options.inputs = typed_inputs(definition.get("inputs").and_then(Value::as_object), &given)?;
+    options.secrets = secrets;
+    options.jobs = Vec::new();
+    let shared = Arc::new(Shared {
+        store: parent.store.clone(),
+        run_id: parent.run_id.clone(),
+        repo: parent.repo.clone(),
+        workflow,
+        options,
+        reporter: parent.reporter.clone(),
+        record: parent.record.clone(),
+        cancel,
+        github: parent.github.clone(),
+        event_payload: parent.event_payload.clone(),
+        cache: parent.cache.clone(),
+    });
+    Ok((shared, definition))
+}
+
 /// Runs a called workflow as part of the same run. Its jobs are recorded
 /// under the caller's key (`caller/job`), and the call ends with one result
 /// and the outputs the called workflow declares.
@@ -816,37 +878,9 @@ fn run_call(
 ) -> JobOutcome {
     let key = call.key.clone();
     let attempt = (|| -> Result<JobOutcome> {
-        let path = called_workflow(parent, &call.uses)?;
-        let workflow = workflow::load(&path)?;
-        let problems = workflow::check(&workflow);
-        if !problems.is_empty() {
-            bail!("{}", problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "));
-        }
-        let Some(definition) = workflow.events.get("workflow_call").cloned() else {
-            bail!("'{}' is not a reusable workflow: it has no 'on: workflow_call'", call.uses);
-        };
-        let given: IndexMap<String, String> = call
-            .with
-            .as_object()
-            .map(|map| map.iter().map(|(k, v)| (k.clone(), expr::to_display(v))).collect())
-            .unwrap_or_default();
-        let mut options = parent.options.clone();
-        options.inputs = typed_inputs(definition.get("inputs").and_then(Value::as_object), &given)?;
-        options.secrets = call.secrets.clone();
-        options.jobs = Vec::new();
-        let wanted = wanted_jobs(&workflow, &[])?;
-        let shared = Arc::new(Shared {
-            store: parent.store.clone(),
-            run_id: parent.run_id.clone(),
-            repo: parent.repo.clone(),
-            workflow,
-            options,
-            reporter: parent.reporter.clone(),
-            record: parent.record.clone(),
-            cancel: call.cancel.clone(),
-            github: parent.github.clone(),
-            event_payload: parent.event_payload.clone(),
-        });
+        let (shared, definition) =
+            enter_call(parent, &call.uses, &call.with, call.secrets.clone(), call.cancel.clone())?;
+        let wanted = wanted_jobs(&shared.workflow, &[])?;
         let mut scheduler = Scheduler {
             shared: shared.clone(),
             resume,
@@ -972,7 +1006,13 @@ pub fn execute(plan: Plan, reporter: Arc<dyn Reporter>, cancel: Cancel) -> Resul
 
     let parallel = options.parallel;
     let keep = options.keep;
-    let shared = build_shared(repo, workflow, options, store, record, reporter, cancel);
+    // Actions that cache through GitHub's service get a local one instead.
+    let cache_dir = store.cache_dir().join("service");
+    cachesvc::sweep(&cache_dir);
+    let bridge = if cfg!(target_os = "linux") { crate::backend::bridge_gateway() } else { None };
+    let mut shared = build_shared(repo, workflow, options, store, record, reporter, cancel);
+    shared.cache = cachesvc::start(cache_dir, bridge).ok().map(Arc::new);
+    let shared = Arc::new(shared);
     let mut scheduler = Scheduler {
         shared: shared.clone(),
         resume,
@@ -1016,6 +1056,25 @@ pub fn execute(plan: Plan, reporter: Arc<dyn Reporter>, cancel: Cancel) -> Resul
     Ok(record)
 }
 
+/// The `needs` context of a job, read back from a run's record. `prefix`
+/// is the chain of callers when the job is inside a reusable workflow.
+fn recorded_needs(record: &RunRecord, prefix: &str, job: &Job) -> Map<String, Value> {
+    let mut needs = Map::new();
+    for need in &job.needs {
+        let full = format!("{prefix}{need}");
+        let inside = format!("{full}/");
+        let legs: Vec<(JobResult, IndexMap<String, String>)> = record
+            .jobs
+            .iter()
+            .filter(|j| j.id == full || j.id.starts_with(&inside))
+            .map(|j| (j.result.unwrap_or(JobResult::Skipped), j.outputs.clone()))
+            .collect();
+        let (result, outputs) = aggregate(&legs);
+        needs.insert(need.clone(), json!({"result": result.needs_result(), "outputs": outputs}));
+    }
+    needs
+}
+
 /// Rebuilds the environment a step of a recorded job ran in, so a command
 /// or a shell can be started inside it.
 pub fn step_environment(
@@ -1049,19 +1108,54 @@ pub fn step_environment(
             job_record.reason.clone().unwrap_or_default()
         );
     }
-    let job = workflow
+    options.event = record.event.clone();
+    options.inputs = record.inputs.clone();
+    let mut shared = Arc::new(build_shared(
+        repo,
+        workflow,
+        options,
+        store,
+        record.clone(),
+        Arc::new(SilentReporter),
+        Cancel::new(),
+    ));
+
+    // A job inside a reusable workflow is recorded as `caller/job`. Walk
+    // down the callers, entering each called workflow as the run did.
+    let segments: Vec<&str> = job_record.id.split('/').collect();
+    let mut prefix = String::new();
+    for caller_key in &segments[..segments.len() - 1] {
+        let caller_id = if shared.workflow.jobs.contains_key(*caller_key) {
+            *caller_key
+        } else {
+            // A matrix leg: `call.2` is leg 2 of job `call`.
+            caller_key.rsplit_once('.').map_or(*caller_key, |(id, _)| id)
+        };
+        let caller = shared
+            .workflow
+            .jobs
+            .get(caller_id)
+            .ok_or_else(|| anyhow!("job '{caller_id}' is no longer in the workflow"))?
+            .clone();
+        let uses =
+            caller.uses.clone().ok_or_else(|| anyhow!("job '{caller_id}' no longer calls a workflow"))?;
+        let ctx = Contexts::default()
+            .with("github", Value::Object(shared.github.clone()))
+            .with("needs", Value::Object(recorded_needs(record, &prefix, &caller)))
+            .with("inputs", Value::Object(shared.options.inputs.clone()))
+            .with("matrix", json!({}));
+        let with =
+            expr::eval_value(&caller.with, &ctx).map_err(|e| anyhow!("in 'with' of '{caller_id}': {e}"))?;
+        let secrets = passed_secrets(&caller, &shared.options.secrets, &ctx)?;
+        shared = enter_call(&shared, &uses, &with, secrets, Cancel::new())?.0;
+        prefix = format!("{prefix}{caller_key}/");
+    }
+    let job_id = segments[segments.len() - 1];
+    let job = shared
+        .workflow
         .jobs
-        .get(&job_record.id)
-        .ok_or_else(|| {
-            if job_record.id.contains('/') {
-                anyhow!(
-                    "job '{}' is inside a reusable workflow; exec and shell do not reach those yet",
-                    job_record.key
-                )
-            } else {
-                anyhow!("job '{}' is no longer in the workflow", job_record.id)
-            }
-        })?
+        .get(job_id)
+        .ok_or_else(|| anyhow!("job '{}' is no longer in the workflow", job_record.id))?
         .clone();
     let index = match step_selector {
         Some(selector) => step_index(&job, selector)?,
@@ -1073,22 +1167,7 @@ pub fn step_environment(
             .map_or(0, |s| s.index)
             .min(job.steps.len().saturating_sub(1)),
     };
-
-    options.event = record.event.clone();
-    options.inputs = record.inputs.clone();
-    let mut needs = Map::new();
-    for need in &job.needs {
-        let legs: Vec<(JobResult, IndexMap<String, String>)> = record
-            .jobs
-            .iter()
-            .filter(|j| j.id == *need)
-            .map(|j| (j.result.unwrap_or(JobResult::Skipped), j.outputs.clone()))
-            .collect();
-        let (result, outputs) = aggregate(&legs);
-        needs.insert(need.clone(), json!({"result": result.needs_result(), "outputs": outputs}));
-    }
-    let shared =
-        build_shared(repo, workflow, options, store, record.clone(), Arc::new(SilentReporter), Cancel::new());
+    let needs = recorded_needs(record, &prefix, &job);
     let ctx = Contexts::default()
         .with("github", Value::Object(shared.github.clone()))
         .with("matrix", Value::Object(job_record.matrix.clone()))

@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
 use crate::backend::Exec;
-use crate::expr;
+use crate::filter;
 use crate::proc::{self, Cancel, Exit};
 use crate::report::Reporter;
 use crate::runner::{self, Plan, RepoInfo, Resume, RunOptions, StepEnvironment};
@@ -126,54 +126,68 @@ fn matches(workflow: &Workflow, repo: &RepoInfo, selector: &str) -> bool {
 /// or scheduled workflow never starts unless it is asked for by name.
 const DEFAULT_EVENTS: &[&str] = &["push", "pull_request"];
 
-/// GitHub's filter patterns: `*` stops at `/`, `**` does not, and a
-/// pattern starting with `!` takes back what earlier ones matched.
-fn filter_matches(patterns: &Value, name: &str) -> bool {
-    let patterns: Vec<String> = match patterns {
-        Value::String(one) => vec![one.clone()],
-        Value::Array(items) => items.iter().map(expr::to_display).collect(),
-        _ => return false,
-    };
-    let mut matched = false;
-    for pattern in &patterns {
-        let (negated, body) = match pattern.strip_prefix('!') {
-            Some(rest) => (true, rest),
-            None => (false, pattern.as_str()),
-        };
-        let hit = match globset::GlobBuilder::new(body).literal_separator(true).build() {
-            Ok(glob) => glob.compile_matcher().is_match(name),
-            Err(_) => body == name,
-        };
-        if hit {
-            matched = !negated;
-        }
+/// The files a push or pull request of the current state would carry:
+/// what differs from the upstream branch (or the default branch), plus
+/// what is not committed yet. `None` when that cannot be worked out.
+pub fn changed_files(repo: &RepoInfo) -> Option<Vec<String>> {
+    if !repo.is_git {
+        return None;
     }
-    matched
+    let git = |args: &[&str]| {
+        proc::capture(std::process::Command::new("git").arg("-C").arg(&repo.root).args(args))
+            .filter(|s| !s.is_empty())
+    };
+    let default = format!("origin/{}", repo.default_branch);
+    let base =
+        git(&["merge-base", "HEAD", "@{upstream}"]).or_else(|| git(&["merge-base", "HEAD", &default]))?;
+    let mut files: Vec<String> = Vec::new();
+    for listing in [
+        git(&["-c", "core.quotepath=false", "diff", "--name-only", &base]),
+        git(&["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"]),
+    ] {
+        files.extend(listing.unwrap_or_default().lines().map(str::to_string));
+    }
+    (!files.is_empty()).then_some(files)
 }
 
 /// Would this event, on this ref, start the workflow on GitHub? Applies
-/// the `branches` and `tags` filters. `paths` filters are not applied:
-/// which files "changed" is not knowable before a push.
-pub fn triggered(workflow: &Workflow, event: &str, repo: &RepoInfo, git_ref: Option<&str>) -> bool {
+/// the `branches`, `tags` and `paths` filters. `changed` is the list of
+/// changed files; without it `paths` filters let everything through.
+pub fn triggered(
+    workflow: &Workflow,
+    event: &str,
+    repo: &RepoInfo,
+    git_ref: Option<&str>,
+    changed: Option<&[String]>,
+) -> bool {
     let Some(config) = workflow.events.get(event) else { return false };
     let has = |key: &str| config.get(key).is_some_and(|v| !v.is_null());
     let branch_filter = |branch: &str| {
         if has("branches") {
-            filter_matches(&config["branches"], branch)
+            filter::list_matches(&config["branches"], branch)
         } else if has("branches-ignore") {
-            !filter_matches(&config["branches-ignore"], branch)
+            !filter::list_matches(&config["branches-ignore"], branch)
         } else {
             true
         }
     };
+    let path_filter = || match changed {
+        None => true,
+        Some(files) if has("paths") => files.iter().any(|f| filter::list_matches(&config["paths"], f)),
+        Some(files) if has("paths-ignore") => {
+            files.iter().any(|f| !filter::list_matches(&config["paths-ignore"], f))
+        }
+        Some(_) => true,
+    };
     let current = repo.branch.clone().unwrap_or_else(|| repo.default_branch.clone());
     match event {
         "push" => match git_ref.and_then(|r| r.strip_prefix("refs/tags/")) {
+            // Path filters are not evaluated for tag pushes.
             Some(tag) => {
                 if has("tags") {
-                    filter_matches(&config["tags"], tag)
+                    filter::list_matches(&config["tags"], tag)
                 } else if has("tags-ignore") {
-                    !filter_matches(&config["tags-ignore"], tag)
+                    !filter::list_matches(&config["tags-ignore"], tag)
                 } else {
                     // Only branch filters: a tag push does not match them.
                     !has("branches") && !has("branches-ignore")
@@ -184,11 +198,11 @@ pub fn triggered(workflow: &Workflow, event: &str, repo: &RepoInfo, git_ref: Opt
                 // Only tag filters: a branch push does not match them.
                 let tags_only =
                     (has("tags") || has("tags-ignore")) && !has("branches") && !has("branches-ignore");
-                !tags_only && branch_filter(branch)
+                !tags_only && branch_filter(branch) && path_filter()
             }
         },
         // Pull request filters look at the branch being merged into.
-        "pull_request" | "pull_request_target" => branch_filter(&repo.default_branch),
+        "pull_request" | "pull_request_target" => branch_filter(&repo.default_branch) && path_filter(),
         _ => true,
     }
 }
@@ -247,6 +261,7 @@ pub fn select_workflows(
         }
         bail!("no workflows in {}", repo.root.join(".github").join("workflows").display());
     }
+    let changed = changed_files(repo);
     let wanted: Vec<&str> = match event {
         Some(event) => vec![event],
         None => DEFAULT_EVENTS.to_vec(),
@@ -254,7 +269,10 @@ pub fn select_workflows(
     let selected: Vec<(Workflow, String)> = workflows
         .iter()
         .filter_map(|w| {
-            wanted.iter().find(|e| triggered(w, e, repo, git_ref)).map(|e| (w.clone(), (*e).to_string()))
+            wanted
+                .iter()
+                .find(|e| triggered(w, e, repo, git_ref, changed.as_deref()))
+                .map(|e| (w.clone(), (*e).to_string()))
         })
         .collect();
     if selected.is_empty() {
@@ -542,6 +560,72 @@ pub fn exec_captured(
     ))
 }
 
+const HOOK_MARK: &str = "# greenci pre-push hook";
+
+fn hook_path(repo: &RepoInfo) -> Result<PathBuf> {
+    if !repo.is_git {
+        bail!("{} is not a git repository", repo.root.display());
+    }
+    let hooks = proc::capture(std::process::Command::new("git").arg("-C").arg(&repo.root).args([
+        "rev-parse",
+        "--git-path",
+        "hooks",
+    ]))
+    .ok_or_else(|| anyhow!("git could not tell where the hooks are"))?;
+    let hooks = PathBuf::from(hooks);
+    Ok(if hooks.is_absolute() { hooks } else { repo.root.join(hooks) }.join("pre-push"))
+}
+
+/// Installs a pre-push hook that stops a push when CI fails locally.
+/// A hook that greenci did not write is only replaced with `force`.
+pub fn hook_install(repo: &RepoInfo, force: bool) -> Result<PathBuf> {
+    let path = hook_path(repo)?;
+    if let Ok(existing) = fs::read_to_string(&path)
+        && !existing.contains(HOOK_MARK)
+        && !force
+    {
+        bail!("{} already exists and was not written by greenci; use --force to replace it", path.display());
+    }
+    let script = [
+        "#!/bin/sh",
+        &format!("{HOOK_MARK} (remove with: greenci hook uninstall)"),
+        "# Runs what a push would start on GitHub, on the commit being pushed.",
+        "# Skip it once with: git push --no-verify",
+        "greenci run --committed --quiet",
+        "status=$?",
+        "if [ \"$status\" -eq 1 ]; then",
+        "  echo \"greenci: CI fails locally, push stopped (git push --no-verify to push anyway)\" >&2",
+        "  exit 1",
+        "fi",
+        "exit 0",
+        "",
+    ]
+    .join("\n");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(path)
+}
+
+/// Removes the hook, if greenci wrote it. Returns whether there was one.
+pub fn hook_uninstall(repo: &RepoInfo) -> Result<bool> {
+    let path = hook_path(repo)?;
+    match fs::read_to_string(&path) {
+        Ok(existing) if existing.contains(HOOK_MARK) => {
+            fs::remove_file(&path)?;
+            Ok(true)
+        }
+        Ok(_) => bail!("{} was not written by greenci; it was left alone", path.display()),
+        Err(_) => Ok(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,8 +665,9 @@ mod tests {
         let mut repo = RepoInfo::discover(Path::new("."));
         repo.branch = Some("feature/login".to_string());
         repo.default_branch = "main".to_string();
-        let on =
-            |text: &str, event: &str, git_ref: Option<&str>| triggered(&parse(text), event, &repo, git_ref);
+        let on = |text: &str, event: &str, git_ref: Option<&str>| {
+            triggered(&parse(text), event, &repo, git_ref, None)
+        };
 
         assert!(on("  push:", "push", None));
         assert!(on("  push:", "push", Some("refs/tags/v1")));
@@ -600,6 +685,33 @@ mod tests {
         assert!(on("  push:\n    branches: [release]", "push", Some("refs/heads/release")));
         assert!(on("  pull_request:\n    branches: [main]", "pull_request", None));
         assert!(!on("  pull_request:\n    branches: [develop]", "pull_request", None));
+    }
+
+    #[test]
+    fn path_filters() {
+        let parse = |on: &str| {
+            workflow::parse_str(
+                Path::new("w.yml"),
+                &format!("on:\n{on}\njobs:\n  a:\n    runs-on: x\n    steps: [{{run: a}}]\n"),
+            )
+            .unwrap()
+        };
+        let repo = RepoInfo::discover(Path::new("."));
+        let changed = |files: &[&str]| files.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        let on =
+            |text: &str, files: &[&str]| triggered(&parse(text), "push", &repo, None, Some(&changed(files)));
+
+        let docs_only = "  push:\n    paths: ['docs/**', '!docs/internal/**']";
+        assert!(on(docs_only, &["docs/guide.md", "src/main.rs"]));
+        assert!(!on(docs_only, &["src/main.rs"]));
+        assert!(!on(docs_only, &["docs/internal/notes.md"]));
+
+        let not_docs = "  push:\n    paths-ignore: ['**.md', 'docs/**']";
+        assert!(!on(not_docs, &["README.md", "docs/a.txt"]));
+        assert!(on(not_docs, &["README.md", "src/main.rs"]));
+        // Unknown changes: do not guess, run it.
+        assert!(triggered(&parse(docs_only), "push", &repo, None, None));
+        assert!(on("  push:", &["anything"]));
     }
 
     #[test]

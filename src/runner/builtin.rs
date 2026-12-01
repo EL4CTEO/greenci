@@ -231,8 +231,10 @@ impl JobRunner {
         let has_head = repo.sha.chars().any(|c| c != '0');
         let snapshot_ref = format!("refs/greenci/{}-{}", self.shared.run_id, self.spec.number);
         let snapshot = match git_ref {
-            None => self.snapshot_working_tree(&repo.root, has_head, &snapshot_ref)?,
-            Some(_) => None,
+            None if !self.shared.options.committed => {
+                self.snapshot_working_tree(&repo.root, has_head, &snapshot_ref)?
+            }
+            _ => None,
         };
         if !has_head && snapshot.is_none() {
             bail!("the repository has no commits and no files to check out");

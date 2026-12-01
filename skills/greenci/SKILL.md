@@ -26,6 +26,8 @@ The `greenci` CLI runs `.github/workflows` locally. The same operations are MCP 
   unsupported jobs is not "CI is green", it is "the jobs that can run here are green".
 - Exit code `3` and status `nothing` mean no job could run. That is not a pass.
 - `--host` runs a job on this machine whatever `runs-on` says. Say so when you used it: the result can differ.
+- Host jobs run for real on the user's machine. Before using `--host` on a workflow you have not read, look at
+  what its steps and actions install or delete.
 
 ## Don't
 

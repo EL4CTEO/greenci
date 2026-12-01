@@ -35,7 +35,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run workflows: the one named, or everything a push would start
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// Continue the last run after a fix, from the step that failed
     Rerun(RerunArgs),
     /// Show the workflows, their jobs, and which can run here
@@ -68,10 +68,27 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Stop a push when CI fails locally (a git pre-push hook)
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
     /// Check that this machine has what jobs need
     Doctor,
     /// Serve the MCP tools on stdio, for coding agents
     Mcp,
+}
+
+#[derive(Subcommand)]
+enum HookAction {
+    /// Install the pre-push hook in this repository
+    Install {
+        /// Replace a pre-push hook that greenci did not write
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove the pre-push hook
+    Uninstall,
 }
 
 #[derive(Args)]
@@ -136,6 +153,9 @@ struct RunArgs {
     /// Run Linux jobs in containers even on a Linux machine
     #[arg(long)]
     docker: bool,
+    /// On Windows, run Linux jobs in WSL even when Docker is there
+    #[arg(long, conflicts_with_all = ["host", "docker"])]
+    wsl: bool,
     /// Container image for a runs-on label (repeatable)
     #[arg(short = 'P', long = "platform", value_name = "LABEL=IMAGE")]
     platforms: Vec<String>,
@@ -145,6 +165,9 @@ struct RunArgs {
     /// Never download actions; use the copies already here
     #[arg(long)]
     offline: bool,
+    /// Test the last commit only, without uncommitted changes
+    #[arg(long)]
+    committed: bool,
     /// Show debug lines and set runner.debug
     #[arg(long)]
     debug: bool,
@@ -268,7 +291,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
     let repo = RepoInfo::discover(&dir);
     let store = Store::new(&repo.root);
     match cli.command {
-        Command::Run(args) => run(repo, args),
+        Command::Run(args) => run(repo, *args),
         Command::Rerun(args) => {
             let secrets = ops::load_secrets(&repo.root, &args.secrets.secrets, &args.secrets.secret_files)?;
             let record = ops::rerun(
@@ -383,6 +406,17 @@ fn dispatch(cli: Cli) -> Result<u8> {
             }
             Ok(0)
         }
+        Command::Hook { action: HookAction::Install { force } } => {
+            let path = ops::hook_install(&repo, force)?;
+            println!("installed {}", path.display());
+            println!("every 'git push' now runs 'greenci run --committed' first; skip once with --no-verify");
+            Ok(0)
+        }
+        Command::Hook { action: HookAction::Uninstall } => {
+            let removed = ops::hook_uninstall(&repo)?;
+            println!("{}", if removed { "removed the pre-push hook" } else { "there was no pre-push hook" });
+            Ok(0)
+        }
         Command::Doctor => doctor(&repo, &store),
         Command::Mcp => unreachable!("handled above"),
     }
@@ -423,6 +457,8 @@ fn run(repo: RepoInfo, args: RunArgs) -> Result<u8> {
                 BackendMode::Host
             } else if args.docker {
                 BackendMode::Docker
+            } else if args.wsl {
+                BackendMode::Wsl
             } else {
                 BackendMode::Auto
             },
@@ -437,6 +473,7 @@ fn run(repo: RepoInfo, args: RunArgs) -> Result<u8> {
             offline: args.offline,
             debug: args.debug,
             keep: 0,
+            committed: args.committed,
         };
         let record = ops::start(repo.clone(), workflow, options, reporter.clone(), cancel.clone())?;
         codes.push(report::exit_code(record.status));
@@ -556,9 +593,24 @@ fn doctor(repo: &RepoInfo, store: &Store) -> Result<u8> {
             (Some(program), true) => format!("{program} is running: Linux jobs run in containers"),
             (Some(program), false) => format!("{program} is installed but not running"),
             _ if host == Os::Linux => "not found: only needed for container jobs and services".into(),
+            _ if !greenci::backend::wsl::distros().is_empty() => {
+                "not found: Linux jobs run in WSL instead".into()
+            }
             _ => "not found: Linux jobs cannot run here (or try them with --host)".into(),
         },
     );
+    if host == Os::Windows {
+        let distros = greenci::backend::wsl::distros();
+        line(
+            !distros.is_empty(),
+            "wsl",
+            if distros.is_empty() {
+                "no distribution: without Docker, Linux jobs need one (wsl --install)".to_string()
+            } else {
+                format!("{}: Linux jobs can run there when Docker is not running", distros.join(", "))
+            },
+        );
+    }
     let node = version("node", "--version");
     line(
         node.is_some(),

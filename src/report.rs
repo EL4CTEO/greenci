@@ -165,7 +165,7 @@ pub fn summarize(record: &RunRecord, store: &Store) -> Summary {
     let unsupported = count(JobResult::Unsupported);
     if unsupported > 0 && !crate::backend::docker_available() {
         next.push(
-            "install Docker to run Linux jobs here, or pass --host to try them on this machine".to_string(),
+            "start Docker (or, on Windows, install a WSL distribution) to run Linux jobs here, or pass --host to try them on this machine".to_string(),
         );
     }
     Summary {

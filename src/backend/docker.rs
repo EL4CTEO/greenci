@@ -42,6 +42,22 @@ pub fn docker_available() -> bool {
     })
 }
 
+/// The address containers use to reach this machine on Linux: the
+/// gateway of Docker's default bridge network.
+pub fn bridge_gateway() -> Option<std::net::IpAddr> {
+    if !docker_available() {
+        return None;
+    }
+    proc::capture(docker().args([
+        "network",
+        "inspect",
+        "bridge",
+        "--format",
+        "{{(index .IPAM.Config 0).Gateway}}",
+    ]))
+    .and_then(|text| text.trim().parse().ok())
+}
+
 fn docker() -> Command {
     let mut command = Command::new(docker_program().unwrap_or("docker"));
     command.stdin(Stdio::null());
