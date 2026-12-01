@@ -2,7 +2,7 @@
 
 # greenci
 
-[![crates.io](https://img.shields.io/crates/v/greenci)](https://crates.io/crates/greenci) [![CI](https://github.com/EL4CTEO/greenci/actions/workflows/ci.yml/badge.svg)](https://github.com/EL4CTEO/greenci/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![crates.io](https://img.shields.io/crates/v/greenci)](https://crates.io/crates/greenci) [![npm](https://img.shields.io/npm/v/@el4cteo/greenci)](https://www.npmjs.com/package/@el4cteo/greenci) [![CI](https://github.com/EL4CTEO/greenci/actions/workflows/ci.yml/badge.svg)](https://github.com/EL4CTEO/greenci/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 **Run your GitHub Actions workflows on your machine. When a step fails, fix it and re-run from that step.**
 
