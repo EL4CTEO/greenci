@@ -221,15 +221,22 @@ pub fn slug(text: &str) -> String {
 }
 
 /// A run id that sorts by time and is short enough to type: the Unix time
-/// in base 36.
+/// in base 36, then two random digits so that runs started in the same
+/// instant (by another greenci, in another repository) never share one.
 pub fn new_run_id() -> String {
-    let mut n = now_ms() / 100;
-    let mut digits = Vec::new();
-    while n > 0 {
-        digits.push(char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
-        n /= 36;
-    }
-    digits.iter().rev().collect()
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+
+    let base36 = |mut n: u64, width: usize| {
+        let mut digits = Vec::new();
+        while n > 0 || digits.len() < width {
+            digits.push(char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
+            n /= 36;
+        }
+        digits.iter().rev().collect::<String>()
+    };
+    let salt = (RandomState::new().build_hasher().finish() ^ u64::from(std::process::id())) % (36 * 36);
+    format!("{}{}", base36(now_ms() / 100, 1), base36(salt, 2))
 }
 
 pub fn copy_tree(from: &Path, to: &Path) -> io::Result<u64> {
@@ -312,7 +319,10 @@ mod tests {
         assert_eq!(short_hash("a"), short_hash("a"));
         assert_ne!(short_hash("a"), short_hash("b"));
         assert_eq!(hex(&[0, 255, 16]), "00ff10");
-        assert!(!new_run_id().is_empty());
+        let (one, two) = (new_run_id(), new_run_id());
+        assert_eq!(one.len(), two.len());
+        assert!(one.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert!(u64::from_str_radix(&one, 36).is_ok(), "the id doubles as github.run_id");
     }
 
     #[test]

@@ -448,7 +448,7 @@ fn cache_is_restored_by_the_next_run() {
     assert!(!first.stdout.contains("restored:"));
 
     let second = repo.run(&["--logs"]);
-    assert_eq!(second.code, 0);
+    assert_eq!(second.code, 0, "{}\n{}", second.stdout, second.stderr);
     assert!(second.stdout.contains("hit=[true]"), "{}", second.stdout);
     assert!(second.stdout.contains("restored: payload"));
 }

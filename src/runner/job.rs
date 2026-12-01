@@ -393,7 +393,7 @@ impl JobRunner {
         if shared.options.debug {
             fixed_env.push(("RUNNER_DEBUG".to_string(), "1".to_string()));
         }
-        fixed_env.push((proc::TRACKING_VARIABLE.to_string(), prefix.clone()));
+        fixed_env.push((proc::TRACKING_VARIABLE.to_string(), format!("{prefix}-p{}", std::process::id())));
         if let Some(cache) = &shared.cache {
             let url = match &spec.placement {
                 // Never on the host. Actions that cache also "clean up"
@@ -447,7 +447,9 @@ impl JobRunner {
             host_services,
             network,
             groups: Vec::new(),
-            tracking_id: prefix.clone(),
+            // The process id makes it unique on this machine even if two
+            // greenci processes ever drew the same run id.
+            tracking_id: format!("{prefix}-p{}", std::process::id()),
             backend,
             shared,
             spec,
