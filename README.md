@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/logo.png" width="128" alt=""></p>
+
 # greenci
 
 **Run your GitHub Actions workflows on your machine. When a step fails, fix it and re-run from that step.**

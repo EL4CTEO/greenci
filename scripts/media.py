@@ -2,7 +2,7 @@
 
     python scripts/media.py [gif|cards]      (needs Pillow; Windows fonts by default, set GC_FONT_* elsewhere)
 
-Writes docs/assets/demo.gif, card-hero.png (1600x1000, for posts) and social.png (1280x640).
+Writes docs/assets/demo.gif, card-hero.png (1600x1000, for posts), social.png (1280x640) and banner.png (1920x384).
 """
 
 import os
@@ -134,7 +134,7 @@ def demo_gif():
 
 
 def terminal_shot(scale=2):
-    term = Terminal(760, 560, size=15, scale=scale)
+    term = Terminal(760, 436, size=15, scale=scale)
     lines = ["[g]$[/] greenci run", *RUN[2:10], "", "[g]$[/] greenci rerun[d]   # after fixing the code[/]", *RERUN[2:]]
     return term.render(lines)
 
@@ -168,12 +168,12 @@ def card(width, height, name, compact=False):
     d.text(((left + logo_size + 30) * k, (top + logo_size / 2) * k), "greenci", font=f(SANS, 68 if compact else 86), fill=TEXT, anchor="lm")
 
     y = top + logo_size + (40 if compact else 64)
-    headline = f(SANS, 40 if compact else 52)
+    headline = f(SANS, 34 if compact else 44)
     for text, color in [("Run GitHub Actions on your machine.", TEXT), ("Re-run from the step that broke.", GREEN)]:
         d.text((left * k, y * k), text, font=headline, fill=color)
-        y += 54 if compact else 70
+        y += 48 if compact else 62
     y += 14 if compact else 24
-    body = f(SANS_REG, 21 if compact else 26)
+    body = f(SANS_REG, 19 if compact else 25)
     for text in [
         "No more pushing “fix ci” and waiting ten minutes.",
         "Fix the code, greenci rerun: same workspace, incremental build.",
@@ -188,7 +188,7 @@ def card(width, height, name, compact=False):
     d.text((left * k + d.textlength("github.com/EL4CTEO/greenci", font=foot), fy), "   ·   cargo install greenci   ·   Rust   ·   MIT", font=foot, fill=MUTED)
 
     shot = terminal_shot(scale=k)
-    scale = 0.56 if compact else 0.74
+    scale = 0.60 if compact else 0.80
     shot = rounded(shot.resize((round(shot.width * scale), round(shot.height * scale)), Image.LANCZOS), 18 * k)
     sx = width * k - shot.width - (44 if compact else 64) * k
     sy = (height * k - shot.height) // 2 - (0 if compact else 10 * k)
@@ -200,6 +200,33 @@ def card(width, height, name, compact=False):
     img.convert("RGB").resize((width, height), Image.LANCZOS).save(OUT / name)
 
 
+def banner():
+    """1920x384, the shape of a Reddit profile or community banner."""
+    k, width, height = 2, 1920, 384
+    img = Image.new("RGBA", (width * k, height * k), BG + (255,))
+    glow = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse([-100 * k, -200 * k, 760 * k, 560 * k], fill=(35, 134, 54, 110))
+    gd.ellipse([1300 * k, -160 * k, 2100 * k, 520 * k], fill=(31, 111, 235, 60))
+    img = Image.alpha_composite(img, glow.filter(ImageFilter.GaussianBlur(120 * k)))
+    slime = Image.open(OUT / "slime.png").convert("RGBA")
+    for size, x, y in [(330, 70, 62), (120, 1700, 60)]:
+        img.alpha_composite(slime.resize((size * k, size * k), Image.LANCZOS), (x * k, y * k))
+    d = ImageDraw.Draw(img)
+    d.text((width * k / 2, 122 * k), "greenci", font=ImageFont.truetype(SANS, 112 * k), fill=TEXT, anchor="mm")
+    d.text((width * k / 2, 222 * k), "Run GitHub Actions on your machine. Re-run from the step that broke.", font=ImageFont.truetype(SANS_REG, 34 * k), fill=MUTED, anchor="mm")
+    mono = ImageFont.truetype(MONO, 25 * k)
+    chips = ["greenci run", "greenci rerun", "greenci exec", "greenci mcp"]
+    widths = [d.textlength(c, font=mono) + 52 * k for c in chips]
+    gap = 18 * k
+    x = (width * k - sum(widths) - gap * (len(chips) - 1)) / 2
+    for chip, w in zip(chips, widths):
+        d.rounded_rectangle([x, 276 * k, x + w, 326 * k], radius=25 * k, fill=(22, 27, 34), outline=EDGE, width=2 * k)
+        d.text((x + w / 2, 301 * k), chip, font=mono, fill=GREEN, anchor="mm")
+        x += w + gap
+    img.convert("RGB").resize((width, height), Image.LANCZOS).save(OUT / "banner.png")
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     what = sys.argv[1] if len(sys.argv) > 1 else "all"
@@ -208,4 +235,5 @@ if __name__ == "__main__":
     if what in ("cards", "all"):
         card(1600, 1000, "card-hero.png")
         card(1280, 640, "social.png", compact=True)
+        banner()
     print("wrote", what, "in", OUT)
