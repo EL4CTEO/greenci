@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- Licensed under Apache-2.0 (0.1.0 was MIT or Apache-2.0).
+- First release with prebuilt binaries.
+
 ## 0.1.0
 
 First release.

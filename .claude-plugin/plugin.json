@@ -1,13 +1,13 @@
 {
   "name": "greenci",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Run this repository's GitHub Actions workflows locally before pushing, and re-run from the step that failed.",
   "author": {
     "name": "EL4CTEO"
   },
   "homepage": "https://github.com/EL4CTEO/greenci",
   "repository": "https://github.com/EL4CTEO/greenci",
-  "license": "MIT OR Apache-2.0",
+  "license": "Apache-2.0",
   "keywords": [
     "github-actions",
     "ci",

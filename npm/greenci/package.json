@@ -1,6 +1,6 @@
 {
   "name": "@el4cteo/greenci",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Run your GitHub Actions workflows on your machine, then re-run from the step that broke. For people and coding agents.",
   "keywords": [
     "github-actions",
@@ -21,25 +21,24 @@
     "type": "git",
     "url": "git+https://github.com/EL4CTEO/greenci.git"
   },
-  "license": "MIT OR Apache-2.0",
+  "license": "Apache-2.0",
   "bin": {
     "greenci": "bin/greenci.js"
   },
   "files": [
     "bin",
     "README.md",
-    "LICENSE-MIT",
-    "LICENSE-APACHE"
+    "LICENSE"
   ],
   "engines": {
     "node": ">=18"
   },
   "optionalDependencies": {
-    "@el4cteo/greenci-win32-x64": "0.1.0",
-    "@el4cteo/greenci-linux-x64": "0.1.0",
-    "@el4cteo/greenci-linux-arm64": "0.1.0",
-    "@el4cteo/greenci-darwin-arm64": "0.1.0",
-    "@el4cteo/greenci-darwin-x64": "0.1.0"
+    "@el4cteo/greenci-win32-x64": "0.1.1",
+    "@el4cteo/greenci-linux-x64": "0.1.1",
+    "@el4cteo/greenci-linux-arm64": "0.1.1",
+    "@el4cteo/greenci-darwin-arm64": "0.1.1",
+    "@el4cteo/greenci-darwin-x64": "0.1.1"
   },
   "publishConfig": {
     "access": "public"

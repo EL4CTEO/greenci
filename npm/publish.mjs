@@ -44,7 +44,7 @@ for (const [target, [os, cpu]] of Object.entries(TARGETS)) {
     version,
     description: `The ${os}-${cpu} binary for greenci.`,
     repository: main.repository,
-    license: "MIT OR Apache-2.0",
+    license: "Apache-2.0",
     os: [os],
     cpu: [cpu],
     ...(os === "linux" ? { libc: ["glibc"] } : {}),
@@ -58,7 +58,7 @@ const dir = path.join(out, "greenci");
 mkdirSync(path.join(dir, "bin"), { recursive: true });
 copyFileSync(path.join(here, "greenci", "bin", "greenci.js"), path.join(dir, "bin", "greenci.js"));
 copyFileSync(path.join(root, "README.md"), path.join(dir, "README.md"));
-for (const f of ["LICENSE-MIT", "LICENSE-APACHE"]) copyFileSync(path.join(root, f), path.join(dir, f));
+copyFileSync(path.join(root, "LICENSE"), path.join(dir, "LICENSE"));
 main.version = version;
 for (const dep of Object.keys(main.optionalDependencies)) main.optionalDependencies[dep] = version;
 writeFileSync(path.join(dir, "package.json"), JSON.stringify(main, null, 2) + "\n");
