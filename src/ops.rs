@@ -589,7 +589,7 @@ pub fn hook_install(repo: &RepoInfo, force: bool) -> Result<PathBuf> {
     let script = [
         "#!/bin/sh",
         &format!("{HOOK_MARK} (remove with: greenci hook uninstall)"),
-        "# Runs what a push would start on GitHub, on the commit being pushed.",
+        "# Runs what a push would start on GitHub, on your last commit.",
         "# Skip it once with: git push --no-verify",
         "greenci run --committed --quiet",
         "status=$?",

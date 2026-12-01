@@ -9,7 +9,7 @@ repository = "https://github.com/EL4CTEO/greenci"
 readme = "README.md"
 keywords = ["github-actions", "ci", "workflow", "local", "mcp"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["/.claude-plugin", "/.mcp.json", "/skills", "/commands", "/.github"]
+exclude = ["/.claude-plugin", "/.mcp.json", "/skills", "/commands", "/.github", "/docs", "/scripts"]
 
 [dependencies]
 anyhow = "1.0.105"
