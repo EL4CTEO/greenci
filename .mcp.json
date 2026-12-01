@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "greenci": {
+      "command": "greenci",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

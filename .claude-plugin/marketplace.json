@@ -1,0 +1,14 @@
+{
+  "name": "greenci",
+  "owner": {
+    "name": "EL4CTEO"
+  },
+  "plugins": [
+    {
+      "name": "greenci",
+      "source": "./",
+      "description": "Run GitHub Actions workflows locally and re-run from the step that failed."
+    }
+  ],
+  "description": "greenci: get CI green before you push."
+}
