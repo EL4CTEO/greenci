@@ -7,7 +7,7 @@
   },
   "homepage": "https://github.com/EL4CTEO/greenci",
   "repository": "https://github.com/EL4CTEO/greenci",
-  "license": "MIT",
+  "license": "MIT OR Apache-2.0",
   "keywords": [
     "github-actions",
     "ci",

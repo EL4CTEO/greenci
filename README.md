@@ -70,4 +70,4 @@ Exit codes: `0` passed, `1` failed, `2` usage or workflow error, `3` nothing cou
 
 ## License
 
-MIT
+MIT or Apache-2.0, at your option.
