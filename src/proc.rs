@@ -11,9 +11,15 @@ use std::time::{Duration, Instant};
 
 /// A flag several owners can raise. A job is cancelled when the run is
 /// (Ctrl-C) or when its matrix asks for it (fail-fast).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Cancel {
     flags: Vec<Arc<AtomicBool>>,
+}
+
+impl Default for Cancel {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Cancel {
@@ -168,6 +174,12 @@ pub fn run(
     cancel: &Cancel,
     on_line: &mut dyn FnMut(&str),
 ) -> io::Result<(Exit, Group)> {
+    if cancel.is_cancelled() {
+        return Ok((Exit::Cancelled, Group::default()));
+    }
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+        return Ok((Exit::TimedOut, Group::default()));
+    }
     let (reader, writer) = io::pipe()?;
     command.stdin(Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
     new_process_group(&mut command);
@@ -177,7 +189,7 @@ pub fn run(
     // end-of-file when the child closes its own.
     drop(command);
 
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::sync_channel::<String>(256);
     let pump = thread::spawn(move || {
         let mut reader = BufReader::new(reader);
         let mut buffer = Vec::new();
@@ -204,35 +216,40 @@ pub fn run(
         let _ = child.kill();
         let _ = child.wait();
     };
-    let mut exit: Option<Exit> = None;
-    let mut exited_at: Option<Instant> = None;
-    loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) => on_line(&line),
-            Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {}
+    const POLL: Duration = Duration::from_millis(50);
+    let mut exit = None;
+    let mut output_open = true;
+    let exit = loop {
+        if output_open {
+            match rx.recv_timeout(POLL) {
+                Ok(line) => on_line(&line),
+                Err(RecvTimeoutError::Disconnected) => output_open = false,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        } else {
+            thread::sleep(POLL);
         }
         if exit.is_none() {
-            if let Some(status) = child.try_wait()? {
-                exit = Some(status.code().map_or(Exit::Killed, Exit::Code));
-                exited_at = Some(Instant::now());
+            let result = if let Some(status) = child.try_wait()? {
+                Some(status.code().map_or(Exit::Killed, Exit::Code))
             } else if cancel.is_cancelled() {
                 stop(&mut child, &mut group);
-                exit = Some(Exit::Cancelled);
-                exited_at = Some(Instant::now());
+                Some(Exit::Cancelled)
             } else if deadline.is_some_and(|d| Instant::now() >= d) {
                 stop(&mut child, &mut group);
-                exit = Some(Exit::TimedOut);
-                exited_at = Some(Instant::now());
-            }
-        } else if exited_at.is_some_and(|at| at.elapsed() > DRAIN) {
-            break;
+                Some(Exit::TimedOut)
+            } else {
+                None
+            };
+            exit = result.map(|result| (result, Instant::now()));
         }
-    }
-    let exit = match exit {
-        Some(exit) => exit,
-        None => child.wait()?.code().map_or(Exit::Killed, Exit::Code),
+        if let Some((result, at)) = exit
+            && (!output_open || at.elapsed() >= DRAIN)
+        {
+            break result;
+        }
     };
+    drop(rx);
     if pump.is_finished() {
         let _ = pump.join();
     }
@@ -311,13 +328,16 @@ mod tests {
     /// is what a plain "kill the process tree" misses.
     #[test]
     fn the_whole_group_is_killed_even_orphans() {
-        let Some(bash) = crate::util::which("bash") else { return };
+        use crate::backend::{Backend, Host};
+
+        let host = Host::new();
+        let Some(bash) = host.find_program("bash", host.base_env()) else { return };
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("alive");
         let marker_text = marker.to_string_lossy().replace('\\', "/");
-        let script = format!("(sleep 2; echo late > '{marker_text}') & sleep 30");
+        let script = "(sleep 2; echo late > \"$1\") & sleep 30";
         let mut command = Command::new(bash);
-        command.args(["-c", &script]);
+        command.args(["-c", script, "greenci-test", &marker_text]);
         let deadline = Instant::now() + Duration::from_millis(500);
         let (exit, _) = run(command, Some(deadline), &Cancel::new(), &mut |_| {}).unwrap();
         assert_eq!(exit, Exit::TimedOut);
@@ -325,9 +345,18 @@ mod tests {
         assert!(!marker.exists(), "a background process survived the kill");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn deadline_is_enforced_after_the_output_pipe_closes() {
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let (exit, _) =
+            run(shell("exec 1>&- 2>&-; sleep 2"), Some(deadline), &Cancel::new(), &mut |_| {}).unwrap();
+        assert_eq!(exit, Exit::TimedOut);
+    }
+
     #[test]
     fn cancel_reaches_children_only() {
-        let parent = Cancel::new();
+        let parent = Cancel::default();
         let child = parent.child();
         child.cancel();
         assert!(child.is_cancelled());

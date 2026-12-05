@@ -22,7 +22,9 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::util;
 
-/// A running cache service. It lives as long as the process.
+const WORKERS_PER_LISTENER: usize = 4;
+
+/// A cache service shared by the container jobs of a run.
 pub struct CacheService {
     pub port: u16,
     /// A second listener containers can reach, when there is one.
@@ -30,6 +32,17 @@ pub struct CacheService {
     /// Sent back by actions as `Authorization: Bearer`; anything without it
     /// is refused.
     pub token: String,
+    listeners: Vec<Arc<Server>>,
+}
+
+impl Drop for CacheService {
+    fn drop(&mut self) {
+        for listener in &self.listeners {
+            for _ in 0..WORKERS_PER_LISTENER {
+                listener.unblock();
+            }
+        }
+    }
 }
 
 impl CacheService {
@@ -63,11 +76,12 @@ fn random_token() -> String {
 pub fn start(dir: PathBuf, docker_ip: Option<IpAddr>) -> Result<CacheService> {
     fs::create_dir_all(&dir)?;
     let state = Arc::new(State { dir, token: random_token(), next: AtomicU64::new(util::now_ms()) });
-    let listen = |address: String| -> Result<u16> {
+    let mut listeners = Vec::new();
+    let mut listen = |address: String| -> Result<u16> {
         let server =
             Arc::new(Server::http(&address).map_err(|e| anyhow!("cache service on {address}: {e}"))?);
         let port = server.server_addr().to_ip().map_or(0, |a| a.port());
-        for _ in 0..4 {
+        for _ in 0..WORKERS_PER_LISTENER {
             let (server, state) = (server.clone(), state.clone());
             thread::spawn(move || {
                 while let Ok(request) = server.recv() {
@@ -75,11 +89,12 @@ pub fn start(dir: PathBuf, docker_ip: Option<IpAddr>) -> Result<CacheService> {
                 }
             });
         }
+        listeners.push(server);
         Ok(port)
     };
     let port = listen("127.0.0.1:0".to_string())?;
     let docker = docker_ip.and_then(|ip| listen(format!("{ip}:0")).ok().map(|port| (ip, port)));
-    Ok(CacheService { port, docker, token: state.token.clone() })
+    Ok(CacheService { port, docker, token: state.token.clone(), listeners })
 }
 
 struct State {
@@ -465,5 +480,20 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["8.bin", "8.json"]);
+    }
+
+    #[test]
+    fn dropping_the_service_releases_its_listener() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let service = start(dir.path().to_path_buf(), None).unwrap();
+        let listener = Arc::downgrade(&service.listeners[0]);
+        drop(service);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while listener.upgrade().is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(listener.upgrade().is_none());
     }
 }

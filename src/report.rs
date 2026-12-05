@@ -4,8 +4,9 @@
 //! output or one JSON object per line. The [`Summary`] at the end is the
 //! same data in both forms, and is what an agent should read.
 
-use std::fs;
-use std::io::{IsTerminal, Write};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -139,17 +140,14 @@ pub fn summarize(record: &RunRecord, store: &Store) -> Summary {
             continue;
         };
         let log = store.job_dir(&record.id, job.number).join(&step.log);
+        let workflow = job.workflow_file.as_deref().unwrap_or(&record.workflow);
         failures.push(Failure {
             job: job.key.clone(),
             job_name: job.name.clone(),
             step_index: step.index,
             step: step.name.clone(),
             exit_code: step.exit_code,
-            location: if step.line > 0 {
-                format!("{}:{}", record.workflow, step.line)
-            } else {
-                record.workflow.clone()
-            },
+            location: if step.line > 0 { format!("{workflow}:{}", step.line) } else { workflow.to_string() },
             annotations: step.annotations.iter().filter(|a| a.level == "error").cloned().collect(),
             excerpt: excerpt(&log, 30),
             log: log.to_string_lossy().into_owned(),
@@ -217,35 +215,41 @@ const SIGNALS: &[&str] = &[
 /// the log, plus earlier lines that look like errors. Agents read this
 /// instead of thousands of lines of build output.
 pub fn excerpt(log: &Path, tail: usize) -> Vec<String> {
-    let Ok(text) = fs::read_to_string(log) else { return Vec::new() };
-    let text = util::strip_ansi(&text);
-    let lines: Vec<&str> = text.lines().collect();
-    let tail_start = lines.len().saturating_sub(tail);
-    let mut out = Vec::new();
-    let earlier: Vec<usize> = lines[..tail_start]
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| {
-            let lower = line.to_lowercase();
-            SIGNALS.iter().any(|signal| lower.contains(signal))
-        })
-        .map(|(i, _)| i)
-        .collect();
+    let Ok(file) = File::open(log) else { return Vec::new() };
     const EARLIER: usize = 12;
-    let skip = earlier.len().saturating_sub(EARLIER);
-    for index in &earlier[skip..] {
-        out.push(clip(lines[*index]));
-        // Compilers put the location on the line after the message.
-        if let Some(next) = lines[..tail_start].get(index + 1)
-            && next.trim_start().starts_with("-->")
+    let mut tail_lines = VecDeque::new();
+    let mut signals: VecDeque<(String, Option<String>)> = VecDeque::new();
+    let mut earlier = 0usize;
+    let mut previous_signal = false;
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let line = if line.contains('\u{1b}') { util::strip_ansi(&line) } else { line };
+        tail_lines.push_back(line);
+        if tail_lines.len() <= tail {
+            continue;
+        }
+        let Some(line) = tail_lines.pop_front() else { break };
+        earlier += 1;
+        if previous_signal
+            && line.trim_start().starts_with("-->")
+            && let Some((_, location)) = signals.back_mut()
         {
-            out.push(clip(next));
+            *location = Some(clip(&line));
+        }
+        let lower = line.to_lowercase();
+        previous_signal = SIGNALS.iter().any(|signal| lower.contains(signal));
+        if previous_signal {
+            if signals.len() == EARLIER {
+                signals.pop_front();
+            }
+            signals.push_back((clip(&line), None));
         }
     }
-    if tail_start > 0 {
-        out.push(format!("... ({} earlier lines not shown)", tail_start.saturating_sub(out.len())));
+    let mut out: Vec<_> =
+        signals.into_iter().flat_map(|(line, location)| [Some(line), location]).flatten().collect();
+    if earlier > 0 {
+        out.push(format!("... ({} earlier lines not shown)", earlier.saturating_sub(out.len())));
     }
-    out.extend(lines[tail_start..].iter().map(|line| clip(line)));
+    out.extend(tail_lines.iter().map(|line| clip(line)));
     out
 }
 
@@ -475,6 +479,13 @@ fn print_summary(
         }
         let _ = writeln!(out, "  {}", style.paint("2", &format!("log: {}", failure.log)));
     }
+    for job in &summary.jobs {
+        if job.result == "failure"
+            && let Some(reason) = &job.reason
+        {
+            let _ = writeln!(out, "{} {}: {reason}", style.paint("1;31", "failed:"), job.name);
+        }
+    }
     if list_unsupported {
         for job in summary.jobs.iter().filter(|j| j.result == "unsupported") {
             let _ = writeln!(
@@ -540,6 +551,7 @@ pub fn exit_code(status: RunStatus) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn excerpt_keeps_the_tail_and_earlier_errors() {

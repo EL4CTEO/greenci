@@ -90,61 +90,105 @@ fn single(atom: &Atom, c: char) -> bool {
     }
 }
 
-fn matches_from(atoms: &[(Atom, Count)], text: &[char]) -> bool {
-    let Some(((atom, count), rest)) = atoms.split_first() else {
-        return text.is_empty();
-    };
-    match atom {
-        Atom::Anything => {
-            // `**/` also matches no directory at all: `**/a.md` matches `a.md`.
-            if let Some(((Atom::Literal('/'), Count::One), after)) = rest.split_first()
-                && matches_from(after, text)
-            {
-                return true;
-            }
-            (0..=text.len()).any(|taken| matches_from(rest, &text[taken..]))
-        }
-        Atom::Segment => {
-            let limit = text.iter().position(|c| *c == '/').unwrap_or(text.len());
-            (0..=limit).any(|taken| matches_from(rest, &text[taken..]))
-        }
-        _ => match count {
-            Count::One => text.first().is_some_and(|c| single(atom, *c)) && matches_from(rest, &text[1..]),
-            Count::Optional => {
-                matches_from(rest, text)
-                    || (text.first().is_some_and(|c| single(atom, *c)) && matches_from(rest, &text[1..]))
-            }
-            Count::Many => {
-                let run = text.iter().take_while(|c| single(atom, **c)).count();
-                (1..=run).any(|taken| matches_from(rest, &text[taken..]))
-            }
-        },
+fn matches(mut atoms: &[(Atom, Count)], mut text: &str) -> bool {
+    while let Some(((Atom::Literal(literal), Count::One), rest)) = atoms.split_first() {
+        let Some(suffix) = text.strip_prefix(*literal) else { return false };
+        text = suffix;
+        atoms = rest;
     }
+    match atoms {
+        [] => return text.is_empty(),
+        [(Atom::Anything, _)] => return true,
+        [(Atom::Segment, _)] => return !text.contains('/'),
+        _ => {}
+    }
+    let text: Vec<char> = text.chars().collect();
+    let end = text.len();
+    // Each row describes which suffixes match starting at a given atom.
+    let mut current = vec![false; end + 1];
+    let mut next = current.clone();
+    let mut after_next = current.clone();
+    next[end] = true;
+    for (index, (atom, count)) in atoms.iter().enumerate().rev() {
+        let directories =
+            *atom == Atom::Anything && atoms.get(index + 1) == Some(&(Atom::Literal('/'), Count::One));
+        current[end] = match atom {
+            Atom::Anything | Atom::Segment => next[end],
+            _ => *count == Count::Optional && next[end],
+        };
+        for i in (0..end).rev() {
+            current[i] = match atom {
+                // Only skip the slash before consuming any characters.
+                Atom::Anything => next[i] || current[i + 1],
+                Atom::Segment => next[i] || (text[i] != '/' && current[i + 1]),
+                _ => match count {
+                    Count::One => single(atom, text[i]) && next[i + 1],
+                    Count::Optional => next[i] || (single(atom, text[i]) && next[i + 1]),
+                    Count::Many => single(atom, text[i]) && (next[i + 1] || current[i + 1]),
+                },
+            };
+        }
+        if directories {
+            for (matched, skip) in current.iter_mut().zip(&after_next) {
+                *matched |= *skip;
+            }
+        }
+        std::mem::swap(&mut next, &mut after_next);
+        std::mem::swap(&mut current, &mut next);
+    }
+    next[0]
 }
 
 /// True when `text` matches one filter pattern.
 pub fn pattern_matches(pattern: &str, text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    matches_from(&parse(pattern), &chars)
+    Pattern::new(pattern).matches(text)
 }
 
-/// True when `text` is selected by a list of patterns: the last pattern
-/// that matches decides, and a `!pattern` un-selects.
-pub fn list_matches(patterns: &Value, text: &str) -> bool {
-    let patterns: Vec<String> = match patterns {
-        Value::String(one) => vec![one.clone()],
-        Value::Array(items) => items.iter().map(crate::expr::to_display).collect(),
-        _ => return false,
-    };
-    let mut selected = false;
-    for pattern in &patterns {
-        match pattern.strip_prefix('!') {
-            Some(negated) if pattern_matches(negated, text) => selected = false,
-            None if pattern_matches(pattern, text) => selected = true,
-            _ => {}
+enum Pattern {
+    Literal(String),
+    Dynamic(Vec<(Atom, Count)>),
+}
+
+impl Pattern {
+    fn new(pattern: &str) -> Self {
+        if pattern.contains(['*', '?', '+', '[', '\\']) {
+            Self::Dynamic(parse(pattern))
+        } else {
+            Self::Literal(pattern.to_string())
         }
     }
-    selected
+
+    fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Literal(literal) => literal == text,
+            Self::Dynamic(atoms) => matches(atoms, text),
+        }
+    }
+}
+
+pub(crate) struct FilterList(Vec<(Pattern, bool)>);
+
+impl FilterList {
+    pub(crate) fn new(patterns: &Value) -> Self {
+        let rule = |pattern: &str| match pattern.strip_prefix('!') {
+            Some(negated) => (Pattern::new(negated), false),
+            None => (Pattern::new(pattern), true),
+        };
+        Self(match patterns {
+            Value::String(one) => vec![rule(one)],
+            Value::Array(items) => items.iter().map(|item| rule(&crate::expr::to_display(item))).collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        // The last matching rule decides.
+        self.0.iter().rev().find(|(pattern, _)| pattern.matches(text)).is_some_and(|(_, select)| *select)
+    }
+}
+
+pub fn list_matches(patterns: &Value, text: &str) -> bool {
+    FilterList::new(patterns).matches(text)
 }
 
 #[cfg(test)]
@@ -208,5 +252,15 @@ mod tests {
         assert!(list_matches(&again, "README.md"));
         assert!(list_matches(&json!("main"), "main"));
         assert!(!list_matches(&json!(null), "main"));
+    }
+
+    #[test]
+    fn wildcard_chains_and_directory_boundaries() {
+        let pattern = format!("{}missing", "*a".repeat(32));
+        assert!(!pattern_matches(&pattern, &"a".repeat(180)));
+        assert!(pattern_matches(&pattern, &format!("{}missing", "a".repeat(180))));
+        assert!(!pattern_matches("**/file", "other-file"));
+        assert!(pattern_matches("**/file", "file"));
+        assert!(pattern_matches("**/file", "dir/file"));
     }
 }

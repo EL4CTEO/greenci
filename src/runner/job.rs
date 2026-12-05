@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -19,7 +19,7 @@ use super::mask::Masker;
 use super::shell;
 use crate::action::{self, ActionRef, Metadata, Runs};
 use crate::backend::{self, Backend, Docker, DockerSpec, Exec, Host, ServiceSpec};
-use crate::cachesvc::CacheService;
+use crate::cachesvc::{self, CacheService};
 use crate::env::EnvMap;
 use crate::expr::{self, Contexts, Status};
 use crate::proc::{self, Cancel, Exit};
@@ -37,6 +37,7 @@ pub(crate) struct Shared {
     pub run_id: String,
     pub repo: RepoInfo,
     pub workflow: Workflow,
+    pub workflow_file: Option<String>,
     pub options: RunOptions,
     pub reporter: Arc<dyn Reporter>,
     pub record: Arc<Mutex<RunRecord>>,
@@ -44,7 +45,7 @@ pub(crate) struct Shared {
     pub github: Map<String, Value>,
     pub event_payload: Value,
     /// The local cache service, for actions that cache through GitHub's.
-    pub cache: Option<Arc<CacheService>>,
+    pub cache: Option<Arc<OnceLock<Option<CacheService>>>>,
 }
 
 impl Shared {
@@ -54,6 +55,18 @@ impl Shared {
             change(job);
         }
         let _ = self.store.save(&record);
+    }
+
+    fn container_cache(&self) -> Option<&CacheService> {
+        self.cache
+            .as_ref()?
+            .get_or_init(|| {
+                let dir = self.store.cache_dir().join("service");
+                let bridge = if cfg!(target_os = "linux") { backend::bridge_gateway() } else { None };
+                cachesvc::sweep(&dir);
+                cachesvc::start(dir, bridge).ok()
+            })
+            .as_ref()
     }
 }
 
@@ -394,24 +407,15 @@ impl JobRunner {
             fixed_env.push(("RUNNER_DEBUG".to_string(), "1".to_string()));
         }
         fixed_env.push((proc::TRACKING_VARIABLE.to_string(), format!("{prefix}-p{}", std::process::id())));
-        if let Some(cache) = &shared.cache {
-            let url = match &spec.placement {
-                // Never on the host. Actions that cache also "clean up"
-                // what they cached, as if the machine were thrown away
-                // afterwards: Swatinem/rust-cache empties ~/.cargo/bin and
-                // deletes ~/.cargo/credentials.toml. In a container that
-                // is harmless; on someone's machine it is not.
-                Placement::Host => None,
-                Placement::Docker { .. } => cache.container_url(),
-                // A WSL guest does not reach this machine's loopback.
-                Placement::Wsl { .. } => None,
-                Placement::Unsupported(_) => None,
-            };
-            if let Some(url) = url {
-                fixed_env.push(("ACTIONS_CACHE_URL".to_string(), url));
-                fixed_env.push(("ACTIONS_RUNTIME_TOKEN".to_string(), cache.token.clone()));
-                masker.add(&cache.token);
-            }
+        // Some cache actions clean up files after saving. Only expose the
+        // service in containers, where that cleanup has an isolated home.
+        if matches!(spec.placement, Placement::Docker { .. })
+            && let Some(cache) = shared.container_cache()
+            && let Some(url) = cache.container_url()
+        {
+            fixed_env.push(("ACTIONS_CACHE_URL".to_string(), url));
+            fixed_env.push(("ACTIONS_RUNTIME_TOKEN".to_string(), cache.token.clone()));
+            masker.add(&cache.token);
         }
 
         let mut secrets = shared.options.secrets.clone();

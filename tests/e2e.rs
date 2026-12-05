@@ -542,6 +542,7 @@ jobs:
         .collect();
     assert_eq!(jobs, [("call / compile", "success"), ("call / verify", "failure"), ("after", "skipped")]);
     assert_eq!(summary["failures"][0]["job"], "call/verify");
+    assert!(summary["failures"][0]["location"].as_str().unwrap().starts_with(".github/workflows/build.yml:"));
 
     // exec reaches a job inside the called workflow, with its inputs.
     let inside =
@@ -559,6 +560,61 @@ jobs:
         .collect();
     assert_eq!(started.first().map(String::as_str), Some("call/verify: Check"), "{started:?}");
     assert_eq!(second.summary()["passed"], 3);
+}
+
+#[test]
+fn a_missing_reusable_workflow_fails_the_run_and_can_be_retried() {
+    let repo = Repo::with_workflow(&format!(
+        "{HEADER}jobs:\n  call:\n    uses: ./.github/workflows/build.yml\n  other:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+    ));
+    let first = repo.run(&[]);
+    let summary = first.summary();
+    assert_eq!(first.code, 1, "{}\n{}", first.stdout, first.stderr);
+    assert_eq!(summary["failed"], 1);
+    assert_eq!(summary["passed"], 1);
+    let call = summary["jobs"].as_array().unwrap().iter().find(|job| job["job"] == "call").unwrap();
+    assert!(call["reason"].as_str().unwrap().contains("build.yml"));
+    let status = repo.greenci(&["status"]);
+    assert!(status.stdout.contains("failed: call:"), "{}", status.stdout);
+
+    write(
+        repo.path(),
+        ".github/workflows/build.yml",
+        "on: workflow_call\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - shell: bash\n        run: echo fixed\n",
+    );
+    let second = repo.greenci(&["rerun", "--json"]);
+    assert_eq!(second.code, 0, "{}\n{}", second.stdout, second.stderr);
+    assert_eq!(second.summary()["passed"], 2);
+    assert_eq!(second.summary()["failed"], 0);
+}
+
+#[test]
+fn path_filters_use_the_worktree_even_without_a_remote() {
+    let repo = Repo::with_workflow(
+        "on:\n  push:\n    paths: ['src/caffè file.txt']\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - shell: bash\n        run: echo ran\n",
+    );
+    write(repo.path(), "docs/file.txt", "unrelated");
+    let skipped = repo.run(&[]);
+    assert_eq!(skipped.code, 2, "{}\n{}", skipped.stdout, skipped.stderr);
+    assert!(skipped.stderr.contains("no workflow runs"));
+    write(repo.path(), "src/caffè file.txt", "matches");
+    let ran = repo.run(&[]);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.summary()["passed"], 1);
+}
+
+#[test]
+fn logs_tail_counts_matching_lines() {
+    let repo = Repo::with_workflow(&format!(
+        "{HEADER}jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Output\n        run: |\n          printf '%s\\n' MATCH-one skip Match-two match-three skip\n          exit 1\n"
+    ));
+    assert_eq!(repo.run(&[]).code, 1);
+    let logs = repo.greenci(&["logs", "--grep", "MATCH", "--tail", "2"]);
+    assert_eq!(logs.code, 0, "{}", logs.stderr);
+    assert_eq!(logs.stdout.lines().skip(1).collect::<Vec<_>>(), ["Match-two", "match-three"]);
+    let tail = repo.greenci(&["logs", "--tail", "2"]);
+    assert_eq!(tail.code, 0, "{}", tail.stderr);
+    assert_eq!(tail.stdout.lines().skip(1).collect::<Vec<_>>(), ["match-three", "skip"]);
 }
 
 /// The bug this guards against: `greenci run` starting a release workflow

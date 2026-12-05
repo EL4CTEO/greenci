@@ -1,8 +1,12 @@
 //! The operations behind the commands. The CLI and the MCP server both
 //! call these, so a person and an agent get exactly the same behaviour.
 
+use std::cell::OnceCell;
+use std::collections::VecDeque;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -133,19 +137,31 @@ pub fn changed_files(repo: &RepoInfo) -> Option<Vec<String>> {
     if !repo.is_git {
         return None;
     }
-    let git = |args: &[&str]| {
-        proc::capture(std::process::Command::new("git").arg("-C").arg(&repo.root).args(args))
-            .filter(|s| !s.is_empty())
+    let git = || {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(&repo.root);
+        command
     };
     let default = format!("origin/{}", repo.default_branch);
-    let base =
-        git(&["merge-base", "HEAD", "@{upstream}"]).or_else(|| git(&["merge-base", "HEAD", &default]))?;
+    let base = proc::capture(git().args(["merge-base", "HEAD", "@{upstream}"]))
+        .or_else(|| proc::capture(git().args(["merge-base", "HEAD", &default])))
+        .unwrap_or_else(|| "HEAD".to_string());
     let mut files: Vec<String> = Vec::new();
-    for listing in [
-        git(&["-c", "core.quotepath=false", "diff", "--name-only", &base]),
-        git(&["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"]),
+    for args in [
+        &["diff", "--name-only", "--no-renames", "-z", &base, "--"][..],
+        &["ls-files", "--others", "--exclude-standard", "-z"][..],
     ] {
-        files.extend(listing.unwrap_or_default().lines().map(str::to_string));
+        let listing = git().args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        if !listing.status.success() {
+            return None;
+        }
+        files.extend(
+            listing
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(|path| String::from_utf8_lossy(path).into_owned()),
+        );
     }
     (!files.is_empty()).then_some(files)
 }
@@ -173,9 +189,13 @@ pub fn triggered(
     };
     let path_filter = || match changed {
         None => true,
-        Some(files) if has("paths") => files.iter().any(|f| filter::list_matches(&config["paths"], f)),
+        Some(files) if has("paths") => {
+            let patterns = filter::FilterList::new(&config["paths"]);
+            files.iter().any(|file| patterns.matches(file))
+        }
         Some(files) if has("paths-ignore") => {
-            files.iter().any(|f| !filter::list_matches(&config["paths-ignore"], f))
+            let patterns = filter::FilterList::new(&config["paths-ignore"]);
+            files.iter().any(|file| !patterns.matches(file))
         }
         Some(_) => true,
     };
@@ -261,22 +281,30 @@ pub fn select_workflows(
         }
         bail!("no workflows in {}", repo.root.join(".github").join("workflows").display());
     }
-    let changed = changed_files(repo);
+    let changed = OnceCell::new();
     let wanted: Vec<&str> = match event {
         Some(event) => vec![event],
         None => DEFAULT_EVENTS.to_vec(),
     };
+    let names: Vec<_> = workflows.iter().map(Workflow::file_name).collect();
     let selected: Vec<(Workflow, String)> = workflows
-        .iter()
+        .into_iter()
         .filter_map(|w| {
-            wanted
-                .iter()
-                .find(|e| triggered(w, e, repo, git_ref, changed.as_deref()))
-                .map(|e| (w.clone(), (*e).to_string()))
+            let event = wanted.iter().find(|&&event| {
+                let paths = w.events.get(event).filter(|_| match event {
+                    "push" => !git_ref.is_some_and(|git_ref| git_ref.starts_with("refs/tags/")),
+                    "pull_request" | "pull_request_target" => true,
+                    _ => false,
+                });
+                let changed = paths
+                    .filter(|config| config.get("paths").is_some() || config.get("paths-ignore").is_some())
+                    .and_then(|_| changed.get_or_init(|| changed_files(repo)).as_deref());
+                triggered(&w, event, repo, git_ref, changed)
+            })?;
+            Some((w, (*event).to_string()))
         })
         .collect();
     if selected.is_empty() {
-        let names: Vec<String> = workflows.iter().map(Workflow::file_name).collect();
         let place = git_ref.map_or_else(|| "this branch".to_string(), str::to_string);
         bail!("no workflow runs on a {} of {place}; name one: {}", wanted.join(" or "), names.join(", "));
     }
@@ -408,6 +436,31 @@ pub struct LogQuery<'a> {
     pub grep: Option<&'a str>,
 }
 
+/// Positions a log at the start of its last `count` lines.
+fn seek_tail(file: &mut fs::File, mut count: usize) -> io::Result<()> {
+    let end = file.seek(SeekFrom::End(0))?;
+    let mut offset = end;
+    let mut buffer = [0; 8192];
+    while offset > 0 {
+        let start = offset.saturating_sub(buffer.len() as u64);
+        file.seek(SeekFrom::Start(start))?;
+        let chunk = &mut buffer[..(offset - start) as usize];
+        file.read_exact(chunk)?;
+        for (index, byte) in chunk.iter().enumerate().rev() {
+            let position = start + index as u64;
+            if *byte == b'\n' && position + 1 != end {
+                count -= 1;
+                if count == 0 {
+                    file.seek(SeekFrom::Start(position + 1))?;
+                    return Ok(());
+                }
+            }
+        }
+        offset = start;
+    }
+    file.rewind()
+}
+
 /// The log of the steps a query selects, with a header per step.
 pub fn logs(store: &Store, record: &RunRecord, query: &LogQuery) -> Result<String> {
     let jobs: Vec<_> = match query.job {
@@ -425,13 +478,15 @@ pub fn logs(store: &Store, record: &RunRecord, query: &LogQuery) -> Result<Strin
         None => record.jobs.iter().collect(),
     };
     let failed_only = query.job.is_none() && query.step.is_none();
+    let grep = query.grep.map(str::to_lowercase);
+    let step_number = query.step.and_then(|selector| selector.parse::<usize>().ok());
     let mut out = String::new();
     let mut matched = false;
     for job in jobs {
         for step in &job.steps {
             let wanted = match query.step {
                 Some(selector) => {
-                    selector.parse::<usize>().is_ok_and(|n| n == step.index + 1)
+                    step_number == Some(step.index + 1)
                         || step.id.as_deref() == Some(selector)
                         || step.name == selector
                 }
@@ -442,21 +497,39 @@ pub fn logs(store: &Store, record: &RunRecord, query: &LogQuery) -> Result<Strin
                 continue;
             }
             matched = true;
-            let path = store.job_dir(&record.id, job.number).join(&step.log);
-            let text = fs::read_to_string(&path).unwrap_or_default();
-            let mut lines: Vec<&str> = text.lines().collect();
-            if let Some(pattern) = query.grep {
-                let pattern = pattern.to_lowercase();
-                lines.retain(|line| line.to_lowercase().contains(&pattern));
-            }
-            if let Some(tail) = query.tail {
-                lines = lines.split_off(lines.len().saturating_sub(tail));
-            }
             let result = step.conclusion.map_or("running", Conclusion::as_str);
             out.push_str(&format!("== {} > {}. {} [{result}]\n", job.name, step.index + 1, step.name));
-            for line in lines {
-                out.push_str(line);
+            if query.tail == Some(0) {
+                continue;
+            }
+            let path = store.job_dir(&record.id, job.number).join(&step.log);
+            let Ok(mut file) = fs::File::open(path) else { continue };
+            let mut tail = query.tail;
+            if grep.is_none()
+                && let Some(count) = tail
+            {
+                seek_tail(&mut file, count)?;
+                tail = None;
+            }
+            let lines = BufReader::new(file)
+                .lines()
+                .map_while(Result::ok)
+                .filter(|line| grep.as_ref().is_none_or(|pattern| line.to_lowercase().contains(pattern)));
+            let append = |line: String| {
+                out.push_str(&line);
                 out.push('\n');
+            };
+            if let Some(tail) = tail {
+                let mut last = VecDeque::new();
+                for line in lines {
+                    if last.len() == tail {
+                        last.pop_front();
+                    }
+                    last.push_back(line);
+                }
+                last.into_iter().for_each(append);
+            } else {
+                lines.for_each(append);
             }
         }
     }
@@ -737,5 +810,18 @@ mod tests {
                 .to_string()
                 .contains("'tag' is required")
         );
+    }
+}
+#[test]
+fn seeking_log_tail_handles_chunks_and_missing_final_newlines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("step.log");
+    let long = "x".repeat(9000);
+    for ending in ["", "\r\n"] {
+        fs::write(&path, format!("first\r\n{long}\r\nlast{ending}")).unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        seek_tail(&mut file, 2).unwrap();
+        let lines = BufReader::new(file).lines().collect::<io::Result<Vec<_>>>().unwrap();
+        assert_eq!(lines, [long.as_str(), "last"]);
     }
 }

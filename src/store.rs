@@ -137,6 +137,8 @@ pub struct JobRecord {
     pub name: String,
     #[serde(default)]
     pub matrix: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_file: Option<String>,
     /// Position in the matrix, from 0, and the matrix size.
     pub index: usize,
     pub total: usize,

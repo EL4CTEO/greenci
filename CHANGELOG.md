@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0
+
+- Fail the run when a reusable workflow cannot load or initialize, show the setup error in status, and clear it after a successful retry.
+- Point failure summaries to the called workflow file and line.
+- Enforce step deadlines and cancellation after output closes, and bound the queue of process output.
+- Stream log excerpts and filtered tails with memory proportional to the lines retained, and seek directly to the end of large logs for unfiltered tails.
+- Match workflow filters without recursive backtracking, reuse parsed path patterns, and consult Git only for events with path filters.
+- Use local changes for path filters in repositories without an upstream, and read Git paths without relying on filename quoting.
+- Start the cache service on demand for Docker jobs and release its listeners when the run ends.
+- Share the previous run record across workers during reruns.
+
 ## 0.1.1
 
 - Licensed under Apache-2.0 (0.1.0 was MIT or Apache-2.0).

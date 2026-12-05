@@ -13,7 +13,6 @@ use super::context::{RunMeta, event_payload, github_context};
 use super::job::{self, JobOutcome, JobSpec, Placement, Shared, StepEnvironment};
 use super::{BackendMode, Plan, RepoInfo, Resume, RunOptions};
 use crate::backend::docker_available;
-use crate::cachesvc;
 use crate::expr::{self, Contexts, Status};
 use crate::proc::Cancel;
 use crate::report::{Event, Reporter, SilentReporter, summarize};
@@ -160,6 +159,7 @@ fn build_shared(
         store,
         repo,
         workflow,
+        workflow_file: None,
         options,
         reporter,
         record: Arc::new(Mutex::new(record)),
@@ -200,13 +200,28 @@ impl Work {
 
 /// A job that calls a reusable workflow (`jobs.<id>.uses`).
 struct Call {
+    id: String,
     key: String,
     name: String,
+    matrix: Map<String, Value>,
+    position: (usize, usize),
     uses: String,
     /// The caller's `with:`, evaluated.
     with: Value,
     secrets: IndexMap<String, String>,
     cancel: Cancel,
+}
+
+impl Call {
+    fn leg(&self) -> Leg<'_> {
+        Leg {
+            id: &self.id,
+            key: &self.key,
+            name: &self.name,
+            matrix: self.matrix.clone(),
+            position: self.position,
+        }
+    }
 }
 
 struct Active {
@@ -287,7 +302,7 @@ struct Leg<'a> {
 
 struct Scheduler {
     shared: Arc<Shared>,
-    resume: Option<Resume>,
+    resume: Option<Arc<Resume>>,
     states: IndexMap<String, State>,
     /// `caller/` for the jobs of a called workflow; empty at the top.
     prefix: String,
@@ -309,10 +324,10 @@ impl Scheduler {
         }
     }
 
-    fn prior(&self, id: &str) -> Vec<JobRecord> {
+    fn prior(&self, id: &str) -> Vec<&JobRecord> {
         self.resume
             .as_ref()
-            .map(|r| r.record.jobs.iter().filter(|j| j.id == id).cloned().collect())
+            .map(|r| r.record.jobs.iter().filter(|j| j.id == id).collect())
             .unwrap_or_default()
     }
 
@@ -421,16 +436,12 @@ impl Scheduler {
                     let Some(work) = active.queue.pop_front() else { break };
                     if active.cancel.is_cancelled() {
                         let reason = "cancelled before it started".to_string();
-                        shared.update_job(work.key(), |record| {
-                            record.result = Some(JobResult::Cancelled);
-                            record.reason = Some(reason.clone());
-                        });
-                        shared.reporter.emit(Event::JobSkipped {
-                            job: work.key().to_string(),
-                            name: work.name().to_string(),
-                            result: JobResult::Cancelled,
-                            reason,
-                        });
+                        match &work {
+                            Work::Call(call) => shared.finish_unrun(call.leg(), JobResult::Cancelled, reason),
+                            Work::Job(_) => {
+                                shared.mark_unrun(work.key(), work.name(), JobResult::Cancelled, reason)
+                            }
+                        }
                         active.finished.push((JobResult::Cancelled, IndexMap::new()));
                         continue;
                     }
@@ -471,25 +482,42 @@ impl Scheduler {
             }
         }
     }
+}
 
+impl Shared {
     /// Records a job that ends without running any step.
     fn finish_unrun(&self, leg: Leg, result: JobResult, reason: String) {
         let (key, name) = (leg.key.to_string(), leg.name.to_string());
         self.record_job(leg, "");
-        self.shared.update_job(&key, |record| {
+        self.mark_unrun(&key, &name, result, reason);
+    }
+
+    fn mark_unrun(&self, key: &str, name: &str, result: JobResult, reason: String) {
+        self.update_job(key, |record| {
             record.result = Some(result);
             record.reason = Some(reason.clone());
+            record.steps.clear();
+            record.outputs.clear();
+            record.workspace = None;
+            record.duration_ms = 0;
         });
-        self.shared.reporter.emit(Event::JobSkipped { job: key, name, result, reason });
+        self.reporter.emit(Event::JobSkipped {
+            job: key.to_string(),
+            name: name.to_string(),
+            result,
+            reason,
+        });
     }
 
     /// Creates the record of a job leg, or resets the one an earlier
     /// attempt left, and returns its directory number.
     fn record_job(&self, leg: Leg, backend: &str) -> usize {
-        let mut record = self.shared.record.lock().unwrap_or_else(|e| e.into_inner());
+        let mut record = self.record.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = record.jobs.iter_mut().find(|j| j.key == leg.key) {
             existing.name = leg.name.to_string();
             existing.matrix = leg.matrix;
+            existing.workflow_file = self.workflow_file.clone();
+            (existing.index, existing.total) = leg.position;
             existing.backend = backend.to_string();
             existing.result = None;
             existing.reason = None;
@@ -501,6 +529,7 @@ impl Scheduler {
             id: leg.id.to_string(),
             name: leg.name.to_string(),
             matrix: leg.matrix,
+            workflow_file: self.workflow_file.clone(),
             index: leg.position.0,
             total: leg.position.1,
             number,
@@ -516,7 +545,9 @@ impl Scheduler {
         });
         number
     }
+}
 
+impl Scheduler {
     /// Turns a job whose needs are all finished into its legs, or into a
     /// final result when it does not run.
     fn prepare(&self, id: &str) -> State {
@@ -531,7 +562,7 @@ impl Scheduler {
         let unrun = |result, reason: String| {
             let leg =
                 Leg { id: &full_id, key: &full_id, name: &plain_name, matrix: Map::new(), position: (0, 1) };
-            self.finish_unrun(leg, result, reason);
+            self.shared.finish_unrun(leg, result, reason);
             done(result)
         };
 
@@ -610,7 +641,7 @@ impl Scheduler {
             fail_fast,
             max_parallel: if max_parallel == 0 { usize::MAX } else { max_parallel },
         };
-        let from = self.resume.as_ref().and_then(|r| r.from.clone());
+        let from = self.resume.as_ref().and_then(|r| r.from.as_ref());
         for (index, matrix) in combinations.into_iter().enumerate() {
             let key = if total == 1 { full_id.clone() } else { format!("{full_id}.{}", index + 1) };
             let strategy_ctx = json!({"fail-fast": fail_fast, "job-index": index, "job-total": total, "max-parallel": if max_parallel == 0 { total } else { max_parallel }});
@@ -629,8 +660,11 @@ impl Scheduler {
             if let Some(uses) = &job.uses {
                 match self.call(job, uses, &leg_ctx) {
                     Ok((with, secrets)) => active.queue.push_back(Work::Call(Box::new(Call {
+                        id: full_id.clone(),
                         key,
                         name,
+                        matrix,
+                        position: (index, total),
                         uses: uses.clone(),
                         with,
                         secrets,
@@ -639,7 +673,7 @@ impl Scheduler {
                     Err(error) => {
                         let leg =
                             Leg { id: &full_id, key: &key, name: &name, matrix, position: (index, total) };
-                        self.finish_unrun(leg, JobResult::Failure, format!("{error:#}"));
+                        self.shared.finish_unrun(leg, JobResult::Failure, format!("{error:#}"));
                         active.finished.push((JobResult::Failure, IndexMap::new()));
                     }
                 }
@@ -667,7 +701,7 @@ impl Scheduler {
                         .map(|e| e.to_string())
                         .unwrap_or_default();
                     let leg = Leg { id: &full_id, key: &key, name: &name, matrix, position: (index, total) };
-                    self.finish_unrun(
+                    self.shared.finish_unrun(
                         leg,
                         JobResult::Failure,
                         format!("in 'runs-on' or 'container': {error}"),
@@ -680,7 +714,7 @@ impl Scheduler {
             let placement = place(&runs_on, &container, has_services, &self.shared.options);
             if let Placement::Unsupported(reason) = &placement {
                 let leg = Leg { id: &full_id, key: &key, name: &name, matrix, position: (index, total) };
-                self.finish_unrun(leg, JobResult::Unsupported, reason.clone());
+                self.shared.finish_unrun(leg, JobResult::Unsupported, reason.clone());
                 active.finished.push((JobResult::Unsupported, IndexMap::new()));
                 continue;
             }
@@ -701,7 +735,7 @@ impl Scheduler {
                     if matches!(before.result, Some(JobResult::Failure | JobResult::Cancelled) | None)
                         || self.selected(before) =>
                 {
-                    let index = match &from {
+                    let index = match from {
                         Some(selector) => step_index(job, selector).ok(),
                         None => before.first_failed_step().map(|s| s.index).filter(|i| *i < job.steps.len()),
                     };
@@ -709,7 +743,7 @@ impl Scheduler {
                 }
                 _ => None,
             };
-            let number = self.record_job(
+            let number = self.shared.record_job(
                 Leg {
                     id: &full_id,
                     key: &key,
@@ -854,6 +888,7 @@ fn enter_call(
         store: parent.store.clone(),
         run_id: parent.run_id.clone(),
         repo: parent.repo.clone(),
+        workflow_file: Some(workflow_file(&parent.repo, &workflow)),
         workflow,
         options,
         reporter: parent.reporter.clone(),
@@ -872,15 +907,19 @@ fn enter_call(
 fn run_call(
     parent: &Arc<Shared>,
     call: Call,
-    resume: Option<Resume>,
+    resume: Option<Arc<Resume>>,
     depth: usize,
     parallel: usize,
 ) -> JobOutcome {
-    let key = call.key.clone();
     let attempt = (|| -> Result<JobOutcome> {
         let (shared, definition) =
             enter_call(parent, &call.uses, &call.with, call.secrets.clone(), call.cancel.clone())?;
         let wanted = wanted_jobs(&shared.workflow, &[])?;
+        // A setup error from a previous attempt is superseded by the called jobs.
+        {
+            let mut record = parent.record.lock().unwrap_or_else(|e| e.into_inner());
+            record.jobs.retain(|job| job.key != call.key);
+        }
         let mut scheduler = Scheduler {
             shared: shared.clone(),
             resume,
@@ -914,12 +953,7 @@ fn run_call(
         Ok(JobOutcome { result, outputs, tolerated: false })
     })();
     attempt.unwrap_or_else(|error| {
-        parent.reporter.emit(Event::JobSkipped {
-            job: key,
-            name: call.name.clone(),
-            result: JobResult::Failure,
-            reason: format!("{error:#}"),
-        });
+        parent.finish_unrun(call.leg(), JobResult::Failure, format!("{error:#}"));
         JobOutcome { result: JobResult::Failure, outputs: IndexMap::new(), tolerated: false }
     })
 }
@@ -1006,16 +1040,12 @@ pub fn execute(plan: Plan, reporter: Arc<dyn Reporter>, cancel: Cancel) -> Resul
 
     let parallel = options.parallel;
     let keep = options.keep;
-    // Actions that cache through GitHub's service get a local one instead.
-    let cache_dir = store.cache_dir().join("service");
-    cachesvc::sweep(&cache_dir);
-    let bridge = if cfg!(target_os = "linux") { crate::backend::bridge_gateway() } else { None };
     let mut shared = build_shared(repo, workflow, options, store, record, reporter, cancel);
-    shared.cache = cachesvc::start(cache_dir, bridge).ok().map(Arc::new);
+    shared.cache = Some(Arc::default());
     let shared = Arc::new(shared);
     let mut scheduler = Scheduler {
         shared: shared.clone(),
-        resume,
+        resume: resume.map(Arc::new),
         states: wanted.iter().map(|id| (id.clone(), State::Waiting)).collect(),
         prefix: String::new(),
         name_prefix: String::new(),
